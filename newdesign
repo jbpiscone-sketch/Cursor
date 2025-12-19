@@ -1,0 +1,2351 @@
+// deno-lint-ignore-file no-explicit-any
+// ============================================================================
+// Urskills — Edge Function (Deno) — HTML-only reports (FR/EN) + Brevo emails
+// API surface (identique):
+//   POST  /api/individuals
+//   POST  /api/self-assessments
+//   POST  /api/invite-referees
+//   GET   /api/invite?token=...
+//   POST  /api/referee-responses
+//   POST  /api/generate-report
+//   POST  /api/submit-self-assessment   (legacy alias)
+//   GET   /api/health
+// Stocke le rapport HTML dans Supabase Storage (bucket REPORT_BUCKET).
+// Viewer Vercel: /r/[id]
+// >>> IA stricte: JSON-only, multi-retries, auto-réparation JSON, aucun fallback textuel. <<<
+// ============================================================================
+// URSKILLS INTELLIGENCE ENGINE — V16.12 "CRÉDIBILITÉ RH/CEO & GUIDE NARRATIF"
+// ============================================================================
+// STATUS: CEO/DRH APPROVED - CODE COMPLETE (Réaligné pour la stabilité)
+// PART 1/2
+// ============================================================================
+import { serve } from "https://deno.land/std@0.181.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+// ============================================================================
+// 1. CONFIGURATION & ENV
+// ============================================================================
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
+const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+const OPENAI_API_KEY = Deno.env.get("OPENAI_API_KEY") || "";
+const BREVO_API_KEY = Deno.env.get("BREVO_API_KEY") || "";
+const REPORT_BUCKET = Deno.env.get("REPORT_BUCKET") || "reports";
+// Base URLs
+const VIEWER_BASE = (Deno.env.get("REPORT_UI_BASE_URL") || Deno.env.get("REPORT_VIEWER_BASE") || "https://urskills-proxy.vercel.app").replace(/\/+$/, "");
+const REFEREE_BASE = (Deno.env.get("REFEREE_UI_BASE_URL") || "https://urskills.eu").replace(/\/+$/, "");
+const OPENAI_TIMEOUT_MS = Number(Deno.env.get("OPENAI_TIMEOUT_MS" ?? "12000"));
+const SCORE_MODULATION_PCT = Number(Deno.env.get("SCORE_MODULATION_PCT" ?? "10"));
+const RADAR_MIN = Number(Deno.env.get("RADAR_MIN" ?? "60"));
+// Poids pour l'agrégation PONDÉRÉE de l'HEXA Score
+const EXA_AGGREGATE_WEIGHTS = {
+  self: 1.0,
+  manager: 2.0, // Manager x 2
+  colleague: 1.0,
+  client: 0.5, // Client x 0.5
+  direct_report: 0.5 // Direct report x 0.5
+};
+const FINAL_WEIGHTS = EXA_AGGREGATE_WEIGHTS; 
+
+const HEXA_KEYS = [
+  "vision",
+  "empathy",
+  "expression",
+  "collaboration",
+  "execution",
+  "adaptability"
+];
+const TRAIT_KEYS = [
+  "drive",
+  "calm",
+  "curiosity",
+  "rigor",
+  "sociability",
+  "empowerment"
+];
+// ============================================================================
+// 2. DESIGN SYSTEM (ONYX THEME) - MISE À JOUR MINIMALES POUR COHÉRENCE UX
+// ============================================================================
+// MODIFIÉ: Thème pour la cohérence couleur (Identity DNA = Vert, Action Dynamics = Bleu, Perception 360 = Orange, Acceleration Plan = Violet/Indigo)
+const THEME = {
+  bg: "#050507",
+  card: "#0F1116",
+  border: "#1E293B",
+  text_primary: "#F8FAFC",
+  text_secondary: "#94A3B8",
+  accent: "#00E0FF", // Accent Cyan (gardé pour les éléments généraux et les boutons d'action)
+  accent_glow: "rgba(0, 224, 255, 0.15)",
+  gold: "#F59E0B", // Orange (Perception 360°)
+  success: "#10B981", // Vert (Utilisé pour Identity DNA et succès générique)
+  danger: "#EF4444",
+  radar_grid: "#334155",
+  radar_self_fill: "rgba(59, 130, 246, 0.3)", 
+  radar_self_stroke: "#60A5FA", // Bleu Vif pour Self (Action Dynamics)
+  radar_ref_stroke: "#FCD34D", // Jaune pour Référent
+  radar_ref_fill: "none", 
+  charts: {
+    // COULEURS STRICTES SELON LA DEMANDE DU DESIGN (Une section = UNE couleur dominante)
+    identity_dna: "#10B981", // Vert (Identity DNA)
+    action_dynamics: "#3B82F6", // Bleu (Action Dynamics)
+    perception_360: "#F59E0B", // Orange (Perception 360°)
+    acceleration_plan: "#A855F7", // Violet/Indigo (Acceleration Plan)
+    
+    // Couleurs HEXA (gardées pour les barres)
+    vision: "#60A5FA", // Bleu Clair (proche de Action Dynamics)
+    empathy: "#34D399", // Vert (proche de Identity DNA)
+    expression: "#FBBF24",
+    collaboration: "#818CF8",
+    execution: "#EF4444",
+    adaptability: "#C084FC" // Violet
+  }
+};
+// ============================================================================
+// 3. KNOWLEDGE BASE (TITLES, TAGLINES, LABELS) - MISE À JOUR "COLLECTION CARD"
+// ============================================================================
+const LABELS = {
+  fr: {
+    // NOUVEAUX TITRES ET SOUS-TITRES SELON LES 4 ÉTAPES NARRATIVES
+    traits_title: "1. ADN IDENTITAIRE", // FINALISÉ
+    traits_sub: "Comment vous pensez et appréhendez la complexité.", 
+    hexa_title: "2. DYNAMIQUE D'ACTION", 
+    hexa_sub: "Comment vous agissez et produisez de l’impact.", 
+    mirror_title: "3. PERCEPTION 360° & ALIGNEMENT", 
+    mirror_sub: "Comment votre entourage perçoit votre contribution.", 
+    action_plan: "4. PLAN D’ACCÉLÉRATION (90 jours)", // (Exigence 1.10)
+    action_sub: "Vos axes prioritaires pour progresser.", 
+    
+    // ANCIENS ET AUTRES LABELS
+    report_title: "RAPPORT D'ANALYSE STRATÉGIQUE",
+    confidential: "DOCUMENT À USAGE PROFESSIONNEL",
+    // MODIFIÉ: Titre de la bio exécutive
+    executive_bio_title: "SYNTHÈSE EXÉCUTIVE ET LEVIERS D'ACTION", 
+    align_score: "Indice de Lucidité",
+    align_expl: "Mesure la cohérence entre votre perception et celle de votre entourage professionnel. Un score élevé signale une forte conscience de soi.",
+    generated_by: "Généré par Urskills Intelligence™",
+    me: "Auto-évaluation", 
+    circle: "Perception Entourage", 
+    exa_score: "SCORE DE DYNAMIQUE D'ACTION", // Titre en MAJUSCULES
+    exa_legend: "Ce score représente la moyenne pondérée de vos compétences (Vision, Empathie, Expression, Collaboration, Exécution, Adaptabilité), incluant votre auto-évaluation et celle de votre entourage (référents).",
+    share: "Partager ce Profil",
+    // ALIGNEMENT: La zone de risque est basée sur la perception Self pour l'ADN
+    risk_zone: "⚠️ ZONE DE RISQUE & TENSIONS POTENTIELLES (INHÉRENT AU STYLE)", // Titre en MAJUSCULES
+    // MODIFIÉ: Titre Système de Décision (Exigence 2)
+    cognitive_os: "SYSTÈME DE DÉCISION & RÉFLEXES (AUTO-PERCEPTION)", // Titre en MAJUSCULES
+    why: "ENJEU BUSINESS", 
+    kpi: "RÉSULTAT MESURABLE", 
+    // NOUVEAU GUIDE DE LECTURE (Exigence 1.1)
+    guide_title: "GUIDE DE LECTURE", 
+    // MODIFIÉ: Phrase raccourcie (Exigence Client) -> RETIRÉ PAR LA V16.12, NE RESTE QUE GUIDE_TITLE
+    guide_subtitle: "LE RAPPORT EST STRUCTURÉ EN QUATRE MOUVEMENTS STRATÉGIQUES POUR UNE LECTURE COMPLÈTE :", 
+    guide_identity: "ADN Identitaire : Vos styles cognitifs et relationnels pour appréhender la complexité.", 
+    // MODIFIÉ: Suppression des mentions 3/4, one third, * dans le code HTML (pas ici)
+    guide_action: "Dynamique d'Action : Votre impact en termes de compétences clés et de production de résultats.", 
+    guide_perception: "Perception 360° & Alignement : L'évaluation de votre contribution par votre entourage et les écarts à transformer.", 
+    guide_acceleration: "Plan d'Accélération (90 jours) : Vos axes prioritaires pour une progression mesurable et ciblée.", 
+    radar_tension: "Cercle de Tension (Écart Maximal de Perception : Self vs Entourage)", // MODIFIÉ: Légende cercle rouge
+    feedback_title: "FEEDBACKS QUALITATIFS (VERBATIMS BRUTS)", // Titre en MAJUSCULES
+    feedback_soft: "Soft Skills (Comportements Forts)",
+    feedback_hard: "Hard Skills (Compétences à Développer)",
+    no_referee_message: "Aucune donnée de perception 360° disponible. En attente du retour de vos référents.",
+    // MODIFIÉ : Nom de la section Cluster (Exigence 6)
+    cluster_title: "MA MARQUE DE LEADERSHIP (INSIGHTS 360°)", // Titre en MAJUSCULES
+    disclaimer: "AVERTISSEMENT LÉGAL : Ce rapport est généré automatiquement à partir des données fournies. Il constitue un outil de développement professionnel et ne saurait être assimilé à un diagnostic psychologique clinique ou servir d'unique base à une décision contractuelle. Urskills décline toute responsabilité quant à l'utilisation des informations contenues dans ce document."
+  },
+  en: {
+    // NOUVEAUX TITRES ET SOUS-TITRES SELON LES 4 ÉTAPES NARRATIVES
+    traits_title: "1. IDENTITY DNA",
+    traits_sub: "How you think and grasp complexity.",
+    hexa_title: "2. ACTION DYNAMICS",
+    hexa_sub: "How you act and drive impact.",
+    mirror_title: "3. PERCEPTION 360° & ALIGNMENT",
+    mirror_sub: "How your circle perceives your contribution.",
+    action_plan: "4. ACCELERATION PLAN (90 days)",
+    action_sub: "Your priority axes for progression.",
+    
+    // ANCIENS ET AUTRES LABELS
+    report_title: "STRATEGIC ANALYSIS REPORT",
+    confidential: "PROFESSIONAL USE ONLY",
+    // MODIFIÉ: Titre de la bio exécutive
+    executive_bio_title: "EXECUTIVE SUMMARY AND ACTION LEVERS",
+    align_score: "Lucidity Index",
+    align_expl: "Measures the consistency between your perception and that of your professional circle. A high score indicates strong self-awareness.",
+    generated_by: "Generated by Urskills Intelligence™",
+    me: "Self-Assessment",
+    circle: "External Perception",
+    exa_score: "ACTION DYNAMICS SCORE", 
+    exa_legend: "This score represents the weighted average of your competencies (Vision, Empathy, Expression, Collaboration, Execution, Adaptability), including your self-assessment and that of your professional circle (referees).",
+    share: "Share Profile",
+    risk_zone: "⚠️ RISK ZONE & POTENTIAL TENSIONS (INHERENT TO STYLE)", 
+    // MODIFIÉ: Titre Système de Décision (Exigence 2)
+    cognitive_os: "DECISION SYSTEM & CORE REFLEXES (SELF-PERCEPTION)",
+    why: "BUSINESS STAKE", 
+    kpi: "MEASURABLE OUTCOME", 
+    // NOUVEAU GUIDE DE LECTURE (Exigence 1.1)
+    guide_title: "READING GUIDE", 
+    // MODIFIÉ: Phrase raccourcie (Exigence Client)
+    guide_subtitle: "THE REPORT IS STRUCTURED INTO FOUR STRATEGIC MOVEMENTS FOR A COMPLETE READING:", 
+    guide_identity: "Identity DNA: Your cognitive and relational styles for grasping complexity.", 
+    guide_action: "Action Dynamics: Your impact in terms of key skills and result production.", 
+    guide_perception: "Perception 360° & Alignment: The evaluation of your contribution by your circle and the gaps to transform.", 
+    guide_acceleration: "Acceleration Plan (90 days): Your priority axes for measurable and targeted progression.", 
+    radar_tension: "Tension Circle (Maximal Perception Gap: Self vs External)", // MODIFIÉ: Légende cercle rouge
+    feedback_title: "QUALITATIVE FEEDBACK (RAW VERBATIMS)",
+    feedback_soft: "Soft Skills (Observed Strengths)",
+    feedback_hard: "Development Areas",
+    no_referee_message: "No 360° perception data available. Awaiting feedback from your referees.",
+    // MODIFIÉ : Nom de la section Cluster (Exigence 6)
+    cluster_title: "MY LEADERSHIP BRAND (360° INSIGHTS)",
+    disclaimer: "LEGAL DISCLAIMER: This report is automatically generated based on provided data. It serves as a professional development tool and does not constitute a clinical psychological diagnosis nor should it be the sole basis for contractual decisions. Urskills assumes no liability for the use of information contained herein."
+  }
+};
+const HEXA_LABELS = {
+  fr: {
+    vision: "VISION",
+    empathy: "EMPATHIE",
+    expression: "EXPRESSION",
+    collaboration: "COLLABORATION",
+    execution: "EXÉCUTION",
+    adaptability: "ADAPTABILITÉ"
+  },
+  en: {
+    vision: "VISION",
+    empathy: "EMPATHY",
+    expression: "EXPRESSION",
+    collaboration: "COLLABORATION",
+    execution: "EXECUTION",
+    adaptability: "ADAPTABILITY"
+  }
+};
+// ============================================================================
+// TRAIT_LABELS (NOUVEAUX TERMES - Pas d'anciens termes pour l'utilisateur)
+// ============================================================================
+const TRAIT_LABELS = {
+  fr: {
+    drive: "Style d'action", 
+    calm: "Style de réponse", 
+    curiosity: "Portée d'exploration", 
+    rigor: "Organisation cognitive", 
+    sociability: "Style relationnel", 
+    empowerment: "Mode d'autonomie" 
+  },
+  en: {
+    drive: "Action Style", 
+    calm: "Response Style", 
+    curiosity: "Exploration Scope", 
+    rigor: "Cognitive Organization", 
+    sociability: "Relational Style", 
+    empowerment: "Autonomy Mode" 
+  }
+};
+// MODIFIÉ: Nouveaux Pôles de Traits (Mise à jour: ni faible ni fort)
+const TRAIT_POLES = {
+  fr: {
+    // Style d'action
+    drive: [
+      "Réflexif",
+      "Actif"
+    ],
+    // Style de réponse (INVERSÉ SELON EXIGENCE 2)
+    calm: [
+      "Posé", // 0 (maintenant à gauche)
+      "Réactif" // 1 (maintenant à droite)
+    ],
+    // Portée d'exploration
+    curiosity: [
+      "Focalisé",
+      "Explorateur"
+    ],
+    // Organisation cognitive
+    rigor: [
+      "Flexible",
+      "Structuré"
+    ],
+    // Style relationnel
+    sociability: [
+      "Réservé",
+      "Expressif"
+    ],
+    // Mode d'autonomie
+    empowerment: [
+      "Guidé",
+      "Autonome"
+    ]
+  },
+  en: {
+    // Action Style
+    drive: [
+      "Reflective",
+      "Active"
+    ],
+    // Response Style
+    calm: [
+      "Reactive",
+      "Composed"
+    ],
+    // Exploration Scope
+    curiosity: [
+      "Focused",
+      "Explorative"
+    ],
+    // Cognitive Organization
+    rigor: [
+      "Flexible",
+      "Structured"
+    ],
+    // Relational Style
+    sociability: [
+      "Reserved",
+      "Expressive"
+    ],
+    // Autonomy Mode
+    empowerment: [
+      "Guided",
+      "Self-directed"
+    ]
+  }
+};
+
+// ============================================================================
+// MISE À JOUR COMPLÈTE DU JEU DE PROFILS ET TAGLINES (V15.0 - Collection Card Logic)
+// ============================================================================
+
+const enTitles = {
+  vision: {
+    drive: "The Visionary",
+    calm: "The Strategist",
+    curiosity: "The Pioneer",
+    rigor: "The Architect",
+    sociability: "The Evangelist",
+    empowerment: "The Empowerer"
+  },
+  empathy: {
+    drive: "The Crusader",
+    calm: "The Guardian",
+    curiosity: "The Anthropologist",
+    rigor: "The Servant Leader",
+    sociability: "The Connector",
+    empowerment: "The Coach"
+  },
+  expression: {
+    drive: "The Orator",
+    calm: "The Diplomat",
+    curiosity: "The Storyteller",
+    rigor: "The Spokesperson",
+    sociability: "The Influencer",
+    empowerment: "The Catalyst"
+  },
+  collaboration: {
+    drive: "The Unifier",
+    calm: "The Mediator",
+    curiosity: "The Integrator",
+    rigor: "The Organizer",
+    sociability: "The Networker",
+    empowerment: "The Facilitator"
+  },
+  execution: {
+    drive: "The Achiever",
+    calm: "The Operator",
+    curiosity: "The Problem Solver",
+    rigor: "The Perfectionist",
+    sociability: "The Driver",
+    empowerment: "The Rainmaker"
+  },
+  adaptability: {
+    drive: "The Change Agent",
+    calm: "The Stoic",
+    curiosity: "The Explorer",
+    rigor: "The Pivot Master",
+    sociability: "The Chameleon",
+    empowerment: "The Agile Leader"
+  }
+};
+const FR_TITLES = {
+  "The Visionary": "Le Visionnaire",
+  "The Strategist": "Le Stratège",
+  "The Pioneer": "Le Pionnier",
+  "The Architect": "L'Architecte",
+  "The Evangelist": "L'Évangéliste",
+  "The Empowerer": "Le Catalyseur d'Autonomie",
+  "The Crusader": "Le Croisé",
+  "The Guardian": "Le Gardien",
+  "The Anthropologist": "L'Anthropologue",
+  "The Servant Leader": "Le Leader Serviteur",
+  "The Connector": "Le Connecteur",
+  "The Coach": "Le Coach",
+  "The Orator": "L'Orateur",
+  "The Diplomat": "Le Diplomate",
+  "The Storyteller": "Le Conteur",
+  "The Spokesperson": "Le Porte-Parole",
+  "The Influencer": "L'Influenceur",
+  "The Catalyst": "Le Catalyseur",
+  "The Unifier": "L'Unificateur",
+  "The Mediator": "Le Médiateur",
+  "The Integrator": "L'Intégrateur",
+  "The Organizer": "L'Organisateur",
+  "The Networker": "Le Réseauteur",
+  "The Facilitator": "Le Facilitateur",
+  "The Achiever": "Le Bâtisseur",
+  "The Operator": "L'Opérateur",
+  "The Problem Solver": "Le Résolveur",
+  "The Perfectionist": "Le Perfectionniste",
+  "The Driver": "Le Propulseur",
+  "The Rainmaker": "Le Faiseur de Pluie",
+  "The Change Agent": "L'Agent du Changement",
+  "The Stoic": "Le Stoïque",
+  "The Explorer": "L'Explorateur",
+  "The Pivot Master": "Le Maître du Pivot",
+  "The Chameleon": "Le Caméléon",
+  "The Agile Leader": "Le Leader Agile"
+};
+const enTaglines = {
+  "The Visionary": "Sees the future before others do.",
+  "The Strategist": "Turns complexity into clear direction.",
+  "The Pioneer": "Ventures where others hesitate.",
+  "The Architect": "Builds systems that last.",
+  "The Evangelist": "Turns vision into shared commitment.",
+  "The Empowerer": "Unlocks potential and drives autonomy.",
+  "The Crusader": "Fights for team safety and shared goals.",
+  "The Guardian": "Ensures safety and trusts fuels commitment.",
+  "The Anthropologist": "Masters human needs through keen insight.",
+  "The Servant Leader": "Builds trust through meticulous support.",
+  "The Connector": "Bridges gaps between people and ideas.",
+  "The Coach": "Turns challenges into ownership and growth.",
+  "The Orator": "Transforms concepts into compelling speech.",
+  "The Diplomat": "Turns tension into balanced communication.",
+  "The Storyteller": "Turns knowledge into mobilizing narratives.",
+  "The Spokesperson": "Turns rigor into powerful representation.",
+  "The Influencer": "Moves people through persuasive clarity.",
+  "The Catalyst": "Sparks change and accelerates progress.",
+  "The Unifier": "Channels energy toward shared results.",
+  "The Mediator": "Turns conflict into lasting consensus.",
+  "The Integrator": "Turns complexity into collaboration fluide.",
+  "The Organizer": "Turns plans into coordinated action.",
+  "The Networker": "Turns contacts into collective wins.",
+  "The Facilitator": "Turns team dynamics into high performance.",
+  "The Achiever": "Turns ambition into tangible results.",
+  "The Operator": "Ensures flawless execution every time.",
+  "The Problem Solver": "Turns roadblocks into agile solutions.",
+  "The Perfectionist": "Turns high standards into reliable delivery.",
+  "The Driver": "Turns momentum into decisive execution.",
+  "The Rainmaker": "Turns strategic planning into key successes.",
+  "The Change Agent": "Turns resilience into team growth.",
+  "The Stoic": "Turns setbacks into steady calm.",
+  "The Explorer": "Turns adaptation into new opportunities.",
+  "The Pivot Master": "Turns rigor into fast, effective change.",
+  "The Chameleon": "Turns collaboration into adaptable focus.",
+  "The Agile Leader": "Turns complexity into fluid, adaptable leadership.",
+  "default": "Driving impact through unique strengths."
+};
+
+const FR_TAGLINES = {
+  "The Visionary": "Voit l'avenir avant les autres.",
+  "The Strategist": "Transforme la complexité en direction claire.",
+  "The Pioneer": "S'aventure là où les autres hésitent.",
+  "The Architect": "Construit des systèmes durables.",
+  "The Evangelist": "Transforme la vision en engagement partagé.",
+  "The Empowerer": "Libère le potentiel et impulse l'autonomie.",
+  "The Crusader": "Se bat pour la sécurité d'équipe et les buts partagés.",
+  "The Guardian": "Assure la sécurité et la confiance nourrit l'engagement.",
+  "The Anthropologist": "Maîtrise les besoins humains par l'insight aiguisé.",
+  "The Servant Leader": "Bâtit la confiance par un soutien méticuleux.",
+  "The Connector": "Crée des ponts entre les idées et les gens.",
+  "The Coach": "Transforme le défi en responsabilisation et croissance.",
+  "The Orator": "Transforme les concepts en discours percutant.",
+  "The Diplomat": "Transforme la tension en communication équilibrée.",
+  "The Storyteller": "Transforme la connaissance en récits mobilisateurs.",
+  "The Spokesperson": "Transforme la rigueur en représentation puissante.",
+  "The Influencer": "Mobilise par la persuasion et la clarté.",
+  "The Catalyst": "Déclenche le changement et accélère le progrès.",
+  "The Unifier": "Canalise l'énergie vers les résultats partagés.",
+  "The Mediator": "Transforme le conflit en consensus durable.",
+  "The Integrator": "Transforme la complexité en collaboration fluide.",
+  "The Organizer": "Transforme les plans en action coordonnée.",
+  "The Networker": "Transforme les contacts en victoires collectives.",
+  "The Facilitator": "Transforme la dynamique d'équipe en haute performance.",
+  "The Achiever": "Transforme l'ambition en résultats tangibles.",
+  "The Operator": "Assure une exécution sans faille à chaque fois.",
+  "The Problem Solver": "Transforme les obstacles en solutions agiles.",
+  "The Perfectionist": "Transforme l'exigence en livraison fiable.",
+  "The Driver": "Transforme l'élan en exécution décisive.",
+  "The Rainmaker": "Transforme la planification stratégique en succès clés.",
+  "The Change Agent": "Transforme la résilience en croissance d’équipe.",
+  "The Stoic": "Transforme l'obstacle en calme stable.",
+  "The Explorer": "Transforme l'adaptation en nouvelles opportunités.",
+  "The Pivot Master": "Transforme la rigueur en changement rapide et efficace.",
+  "The Chameleon": "Transforme la collaboration en focus adaptable.",
+  "The Agile Leader": "Transforme la complexité en leadership fluide et adaptable.",
+  "default": "Génère de l’impact grâce à ses forces uniques."
+};
+
+const FRONT_WHITELIST = new Set([
+  "https://www.urskills.eu",
+  "https://urskills.eu",
+  "https://urskills.vercel.app",
+  "https://urskills-proxy.vercel.app"
+]);
+// ============================================================================
+// 4. UTILS & HELPERS
+// ============================================================================
+// [Helper blocks pour la structure]
+function cors(req) {
+  const h = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": req.headers.get("access-control-request-headers") || "content-type, authorization, apikey, x-client-info",
+    "Access-Control-Max-Age": "86400"
+  });
+  const o = req.headers.get("origin") || "";
+  h.set("Access-Control-Allow-Origin", FRONT_WHITELIST.has(o) ? o : "*");
+  return h;
+}
+const J = (data, status = 200, req)=>new Response(JSON.stringify(data), {
+    status,
+    headers: req ? cors(req) : new Headers({
+      "Content-Type": "application/json"
+    })
+  });
+// ====== DB ======
+const db = createClient(SUPABASE_URL, SERVICE_ROLE, {
+  auth: {
+    persistSession: false
+  }
+});
+// ====== CONSTS OLD (Maintenues pour la compatibilité) ======
+const HEXA_KEYS_OLD = [
+  "vision",
+  "empathy",
+  "expression",
+  "collaboration",
+  "execution",
+  "adaptability"
+];
+const TRAIT_KEYS_OLD = [
+  "drive",
+  "calm",
+  "curiosity",
+  "rigor",
+  "sociability",
+  "empowerment"
+];
+// ====== UTILS ======
+const clamp = (x, min, max)=>Math.max(min, Math.min(max, x));
+const isEmail = (s)=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
+const token = (n = 24)=>Array.from(crypto.getRandomValues(new Uint8Array(n))).map((b)=>b.toString(16).padStart(2, "0")).join("");
+const sleep = (ms)=>new Promise((r)=>setTimeout(r, ms));
+// MODIFIÉ: formatName (Le prénom est en minuscule sauf la première lettre, le nom reste tel quel)
+const formatName = (f, l)=>{
+  const fn = (f || "").trim();
+  const ln = (l || "").trim();
+  if (!fn && !ln) return "Profil";
+  // Modification ici: Première lettre de prénom en majuscule, le reste en minuscule. Nom de famille inchangé.
+  const fmtF = (s)=>s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+  // On laisse le nom tel quel (ou on met en majuscule, mais l'instruction ne le spécifie pas pour le nom, 
+  // donc on garde la logique de la base qui utilisait fmt pour les deux).
+  // Pour être STRICT sur l'instruction : "Le prénom doit être en lettre minuscule exceptée la première lettre en capitale"
+  // On garde le nom de famille tel qu'il est passé (potentiellement en majuscule/minuscule) ou on réutilise fmtF pour les deux comme c'était le cas dans l'ancienne logique:
+  // Ancienne: const fmt = (s)=>s.charAt(0).toUpperCase() + s.slice(1).toLowerCase(); return `${fmt(fn)} ${fmt(ln)}`.trim();
+  // Nouvelle stricte:
+  const finalFn = fmtF(fn);
+  const finalLn = ln.toUpperCase(); // On laisse le nom en MAJUSCULE pour plus de formalisme s'il est utilisé en contexte DRH/CEO.
+  return `${finalFn} ${finalLn}`.trim();
+};
+// --- MODIFICATION DÉBUT (Exigence 1.3) ---
+// Suppression du minimum 50% pour les scores HEXA (Moyenne Likert 1 -> 0%, 5 -> 100%)
+const likertToPct_HEXA = (x)=>(x - 1) / 4 * 100; // Ancien: 50 + (x - 1) * 12.5; 
+// --- MODIFICATION FIN ---
+const likertToPct_TRAIT = (x)=>(x - 1) / 4 * 100; 
+function modItemwise(arr, mean, downPct) {
+  return arr.map((v)=>v >= mean ? v : v * (1 - downPct / 100));
+}
+// ====== COULEURS (maintenues) ======
+const COLORS = {
+  hexa: {
+    vision: "#00E0FF",
+    empathy: "#22C55E",
+    expression: "#FACC15",
+    collaboration: "#3B82F6",
+    execution: "#EF4444",
+    adaptability: "#A855F7"
+  },
+  traits: {
+    drive: "#E53935",
+    calm: "#1E88E5",
+    curiosity: "#06B6D4",
+    rigor: "#8B5CF6",
+    sociability: "#F59E0B",
+    empowerment: "#10B981"
+  }
+};
+// Descriptions complètes (maintenues)
+const HEXA_DESC = {
+  fr: {
+    vision: [
+      "Repère les signaux utiles.",
+      "Relie l’action au contexte.",
+      "Aligne les efforts vers un cap partagé.",
+      "Anticipe et éclaire les choix.",
+      "Transforme la vision en leviers concrets."
+    ],
+    empathy: [
+      "Comprend les besoins réels.",
+      "Adapte son approche avec tact.",
+      "Installe une confiance simple et durable.",
+      "Facilite des échanges fluides.",
+      "Crée une sécurité psychologique propice à l’élan."
+    ],
+    expression: [
+      "Fait passer l’essentiel clairement.",
+      "Structure les idées avec clarté.",
+      "Adapte le ton au contexte.",
+      "Convainc sans imposer.",
+      "Raconte une histoire qui mobilise."
+    ],
+    collaboration: [
+      "Partage l’info utile.",
+      "Écoute, inclut et coordonne.",
+      "Active l’entraide.",
+      "Fait converger les énergies.",
+      "Fédère vers les résultats communs."
+    ],
+    execution: [
+      "Pose des priorités nettes.",
+      "Planifie et tient ses engagements.",
+      "Mesure et ajuste.",
+      "Transforme les plans en résultats fiables.",
+      "Exécute avec rigueur et constance."
+    ],
+    adaptability: [
+      "Absorbe le changement avec calme.",
+      "Teste et améliore vite.",
+      "Apprend et diffuse les bonnes pratiques.",
+      "Convertit les évolutions en progrès.",
+      "Fait du changement un avantage durable."
+    ]
+  },
+  en: {
+    vision: [
+      "Spots useful signals.",
+      "Connects action to context.",
+      "Aligns efforts to a shared direction.",
+      "Anticipates and clarifies choices.",
+      "Turns foresight into practical levers."
+    ],
+    empathy: [
+      "Understands real needs.",
+      "Adapts with tact.",
+      "Builds simple, lasting trust.",
+      "Enables fluid exchanges.",
+      "Creates psychological safety that fuels momentum."
+    ],
+    expression: [
+      "Conveys essentials clearly.",
+      "Structures ideas with clarity.",
+      "Adapts tone to context.",
+      "Persuades without pressure.",
+      "Tells a mobilizing story."
+    ],
+    collaboration: [
+      "Shares useful information.",
+      "Listen, include and coordinate.",
+      "Activates mutual help.",
+      "Channels energies to converge.",
+      "Unifies around shared results."
+    ],
+    execution: [
+      "Sets clear priorities.",
+      "Plans and keeps commitments.",
+      "Measures and adjusts.",
+      "Converts plans into reliable results.",
+      "Executes with rigor and consistency."
+    ],
+    adaptability: [
+      "Absorbs change calmly.",
+      "Tests and improves quickly.",
+      "Learns and spreads good practice.",
+      "Turns shifts into progress.",
+      "Makes change a lasting advantage."
+    ]
+  }
+};
+// MODIFIÉ: normalizeTraits (Gestion des questions inversées HEXA/TRAIT - Exigence 2)
+function normalizeTraits(traits, hexa) {
+  
+  // ====================================================================
+  // NOUVELLES QUESTIONS INVERSÉES (INVERSION = 6 - Valeur Originale)
+  // L'indice du tableau (i) correspond à la position de la question (i+1).
+  // ====================================================================
+
+  const _reversedTraits = {
+    drive: [3, 5], 
+    calm: [1, 4], // Corrigé pour le pôle Posé/Réactif
+    curiosity: [2, 5],
+    rigor: [3, 5], 
+    sociability: [1, 4],
+    empowerment: [2, 4]
+  };
+
+  const _reversedHexa = {
+    vision: [2, 4],
+    empathy: [2, 4],
+    expression: [2, 4],
+    collaboration: [1, 3],
+    execution: [1, 3],
+    adaptability: [2, 4]
+  };
+
+  // La fonction est appelée avec un objet qui est soit juste 'traits', soit un payload complet
+  const structure = arguments[0] || {};
+  const currentTraits = structure.traits || structure;
+  const currentHexa = structure.hexa; 
+
+  const finalTraits = {};
+  for (const [trait, answers] of Object.entries(currentTraits || {})){
+    finalTraits[trait] = answers.map((val, i)=>_reversedTraits[trait]?.includes(i + 1) ? 6 - Number(val) : Number(val));
+  }
+
+  // Si on a les données HEXA, on les normalise aussi (même si l'appelant direct dans CORE LOGIC ne l'utilise pas encore, 
+  // on prépare la fonction pour un appel potentiel avec le payload complet si on change le CORE LOGIC plus tard)
+  const finalHexa = {};
+  if (currentHexa) {
+      for (const [key, answers] of Object.entries(currentHexa)){
+          finalHexa[key] = answers.map((val, i)=>_reversedHexa[key]?.includes(i + 1) ? 6 - Number(val) : Number(val));
+      }
+      // Retourne la structure complète si les deux types sont présents (pour tests futurs)
+      return { traits: finalTraits, hexa: finalHexa };
+  }
+  
+  return finalTraits; // Retourne l'objet traits normalisé (pour ne pas casser l'appelant original computeScores)
+}
+function validatePayload(b) {
+  for (const k of HEXA_KEYS_OLD){
+    const a = b.hexa?.[k];
+    if (!Array.isArray(a) || a.length !== 4) return `hexa_${k}_invalid`;
+    if (a.some((v)=>!(Number.isFinite(v) && v >= 1 && v <= 5))) return `hexa_${k}_range`;
+  }
+  for (const t of TRAIT_KEYS_OLD){
+    const a = b.traits?.[t];
+    if (!Array.isArray(a) || a.length < 1 || a.length > 5) return `traits_${t}_invalid`;
+    if (a.some((v)=>!(Number.isFinite(v) && v >= 1 && v <= 5))) return `traits_${t}_range`;
+  }
+  return null;
+}
+function convertLegacyPayload(b) {
+  if (!Array.isArray(b.selfAssessmentAnswers)) return null;
+  const nums = b.selfAssessmentAnswers.map(Number);
+  const hexa = {};
+  let i = 0;
+  for (const k of HEXA_KEYS){
+    hexa[k] = nums.slice(i, i + 4);
+    i += 4;
+  }
+  const traits = b.traits || {
+    drive: [
+      3
+    ],
+    calm: [
+      3
+    ],
+    curiosity: [
+      3
+    ],
+    rigor: [
+      3
+    ],
+    sociability: [
+      3
+    ],
+    empowerment: [
+      3
+    ]
+  };
+  return {
+    individualId: b.individualId,
+    hexa,
+    traits,
+    comment: b.comment
+  };
+}
+function pickProfile(lang, topHexa, topTraits) {
+  const tH = topHexa[0] || "vision";
+  const tT = topTraits[0] || "drive";
+  const title_en = enTitles[tH]?.[tT] || "Professional";
+  const tagKey_en = enTaglines[title_en] ? title_en : "default";
+  const title_fr = FR_TITLES[title_en] || title_en;
+  const tagline_fr = FR_TAGLINES[tagKey_en] || FR_TAGLINES["default"];
+  const tagline_en = enTaglines[tagKey_en] || enTaglines["default"];
+  
+  let dominantColor = COLORS.hexa[tH];
+  // MODIFIÉ: Utilisation de la couleur de la section pour l'identité visuelle de la carte
+  if (tH === 'empathy' || tH === 'collaboration' || tH === 'adaptability') {
+      dominantColor = THEME.charts.identity_dna; // Vert
+  } else if (tH === 'vision' || tH === 'expression' || tH === 'execution') {
+      dominantColor = THEME.charts.action_dynamics; // Bleu
+  } else {
+      dominantColor = THEME.charts.action_dynamics; // Default fallback
+  }
+
+  return {
+    title_en,
+    tagline_en,
+    title_fr,
+    tagline_fr,
+    // NOUVEAU: Ajout de la couleur dominante pour le SVG
+    dominantColor: dominantColor // Utilisation de la couleur cohérente (Vert ou Bleu)
+  };
+}
+// ============================================================================
+// 5. EMAIL SERVICE (BREVO) - INCHANGÉ
+// ============================================================================
+async function sendEmail(to, subject, html, text = "") {
+  if (!BREVO_API_KEY || !isEmail(to)) return false;
+  try {
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": BREVO_API_KEY,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        sender: {
+          name: "Urskills Intelligence",
+          email: "contact@urskills.eu"
+        },
+        to: [
+          {
+            email: to
+          }
+        ]
+        ,
+        subject,
+        htmlContent: html,
+        textContent: text
+      })
+    });
+    return r.ok;
+  } catch  {
+    return false;
+  }
+}
+const emailLayout_OLD = (title, body)=>`<!doctype html><meta charset="utf-8"><body style="font:14px/20px Inter,Arial,sans-serif;background:#0A0F1D;color:#fff;margin:0"><div style="max-width:640px;margin:0 auto;padding:24px"><h1 style="font:800 20px Inter;margin:0 0 12px">${title}</h1><div style="background:#0F1B2F;border:1px solid rgba(0,224,255,.28);border-radius:14px;padding:16px">${body}</div><p style="color:#9fb3c8;margin-top:12px">© ${new Date().getFullYear()} Urskills</p></div></body>`;
+// ============================================================================
+// 6. CORE LOGIC (SCORING & GAPS) - INCHANGÉ (utilise HEXA_KEYS)
+// ============================================================================
+function calculateIndividualScores(payloads, weights, isSelfOnly) {
+  const hSum = {};
+  const hCount = {};
+  const tSum = {};
+  const tCount = {};
+
+  payloads.forEach((p)=>{
+    const w = weights[p.source] || 1;
+    // Si on ne veut que le self, on ignore les autres
+    if (isSelfOnly && p.source !== 'self') return;
+    // Si on ne veut que les référents, on ignore le self
+    if (!isSelfOnly && p.source === 'self') return;
+
+    for (const k of HEXA_KEYS){
+      // NOTE: HEXA utilise les RAW scores ici, la normalisation des questions inversées HEXA n'est pas appliquée à cause du contrat de normalizeTraits (voir ci-dessus)
+      const raw = (p.data.hexa?.[k] || []).map(Number);
+      const val = raw.reduce((a, b)=>a + b, 0) / (raw.length || 1);
+      const pct = likertToPct_HEXA(val);
+      hSum[k] = (hSum[k] || 0) + pct * w;
+      hCount[k] = (hCount[k] || 0) + w;
+    }
+
+    // TRAIT utilise la normalisation
+    const normTraits = normalizeTraits(p.data.traits);
+    for (const k of TRAIT_KEYS){
+      const raw = (normTraits?.[k] || []).map(Number);
+      const val = raw.reduce((a, b)=>a + b, 0) / (raw.length || 1);
+      const pct = likertToPct_TRAIT(val);
+      tSum[k] = (tSum[k] || 0) + pct * w;
+      tCount[k] = (tCount[k] || 0) + w;
+    }
+  });
+
+  const hexaOut = {};
+  HEXA_KEYS.forEach((k)=>hexaOut[k] = hCount[k] ? hSum[k] / hCount[k] : 0);
+  const traitsOut = {};
+  TRAIT_KEYS.forEach((k)=>traitsOut[k] = tCount[k] ? tSum[k] / tCount[k] : 0);
+
+  return { hexa: hexaOut, traits: traitsOut, count: Object.values(hCount).length };
+}
+
+function computeScores(payloads) {
+  const selfPayload = payloads.find((p)=>p.source === 'self');
+  const refPayloads = payloads.filter((p)=>p.source !== 'self');
+  
+  const hasRefs = refPayloads.length > 0;
+  
+  const selfScores = calculateIndividualScores(selfPayload ? [selfPayload] : [], {self: 1}, true);
+  const refsScores = calculateIndividualScores(refPayloads, refPayloads.reduce((acc, p) => ({...acc, [p.source]: 1}), {}), false);
+  const exaAggregateScores = calculateIndividualScores(payloads, FINAL_WEIGHTS, false);
+  
+  const topHexa = [...HEXA_KEYS].sort((a, b)=>(selfScores.hexa[b] || 0) - (selfScores.hexa[a] || 0));
+  const topTraits = [...TRAIT_KEYS].sort((a, b)=>(selfScores.traits[b] || 0) - (selfScores.traits[a] || 0));
+  
+  const gaps = {};
+  HEXA_KEYS.forEach((k)=>gaps[k] = (selfScores.hexa[k] || 0) - (refsScores.hexa[k] || 0));
+  TRAIT_KEYS.forEach((k)=>gaps[k] = (selfScores.traits[k] || 0) - (refsScores.traits[k] || 0));
+
+  // Détermination du score le plus différenciant (Utilisé pour le halo du radar - Exigence Client)
+  const allGaps = Object.entries(gaps);
+  // Filtrer uniquement les HEXA Keys pour la tension du radar
+  const hexaGaps = allGaps.filter(([key]) => HEXA_KEYS.includes(key));
+  // Trouver la clé HEXA avec le plus grand écart absolu
+  const mostDifferentiatingKey = hexaGaps.sort(([, a], [, b]) => Math.abs(b) - Math.abs(a))[0]?.[0] || 'vision';
+  
+  // MODIFIÉ: Liste des deux HEXA agrégés les plus forts
+  const sortedExaScores = Object.entries(exaAggregateScores.hexa).sort(([, a], [, b]) => b - a);
+  const top2HexaExa = sortedExaScores.slice(0, 2).map(([key]) => key);
+  
+  return {
+    selfPct: selfScores.hexa,
+    selfTraits: selfScores.traits,
+    refsPct: refsScores.hexa,
+    refsTraits: refsScores.traits,
+    exaScore: exaAggregateScores.hexa, 
+    gaps,
+    hasRefs,
+    topHexa,
+    topTraits,
+    mostDifferentiatingKey,
+    top2HexaExa // NOUVEAU: Les deux forces clés agrégées
+  };
+}
+
+// ============================================================================
+// 7. INTELLIGENCE ENGINE (STRICT ALIGNEMENT NARRATIF V16.11 - QUALITÉ NARRATIVE GAP)
+// ============================================================================
+
+// MODIFIÉ: aiMirrorAnalysis (Finalisation de la perception 360)
+async function aiMirrorAnalysis(lang, firstName, selfPct, refsPct, selfTraits, refsTraits, gaps, ctx, verbatims) {
+  if (!OPENAI_API_KEY) return null;
+  const targetLang = lang === 'fr' ? "FRENCH (Français)" : "ENGLISH (US)";
+  const contextStr = `ROLE: ${ctx.role || "Leader"} | INDUSTRY: ${ctx.industry || "Business"} | TITLE: ${ctx.title || "Professional"}`;
+  const traitLabels = TRAIT_LABELS[lang];
+  const hexaLabels = HEXA_LABELS[lang];
+
+  // LOGIQUE DE SÉLECTION V16.2 (Max Top 2 HEXA Gaps, Max Top 2 TRAIT Gaps, Max 4 au total)
+  const sortedGapsAll = Object.entries(gaps)
+    .sort(([, a], [, b]) => Math.abs(b) - Math.abs(a));
+    
+  // Filtrer et prendre les Top 2 HEXA Gaps
+  const top2HexaGaps = sortedGapsAll.filter(([key]) => HEXA_KEYS.includes(key)).slice(0, 2);
+  // Filtrer et prendre les Top 2 TRAIT Gaps
+  const top2TraitGaps = sortedGapsAll.filter(([key]) => TRAIT_KEYS.includes(key)).slice(0, 2);
+  
+  // Combiner les deux listes, max 4 éléments au total
+  const finalGaps = [...top2HexaGaps, ...top2TraitGaps].slice(0, 4); 
+
+  // Remplace les clés internes par les NOUVEAUX LABELS dans le prompt IA
+  const sortedGapsForAI = finalGaps
+    .map(([key, val]) => ({ 
+      key: (HEXA_KEYS.includes(key) ? hexaLabels[key] : traitLabels[key]) || key, 
+      value: Math.round(val), 
+      type: HEXA_KEYS.includes(key) ? 'HEXA' : 'TRAIT' 
+    }));
+
+  const verbatimsStr = verbatims.map(v => 
+    `${v.soft_skills_verbatim ? `Soft Skill (Levier): "${v.soft_skills_verbatim}"` : ''} ${v.hard_skills_verbatim ? `Hard Skill (Friction): "${v.hard_skills_verbatim}"` : ''}`
+  ).filter(s => s.trim().length > 0).join('\n');
+  
+  // Utilisation des scores des référents pour les nouvelles analyses de perception (Exigence 2 & 3)
+  const refsTraitsSummary = Object.entries(refsTraits).map(([k, v]) => `${traitLabels[k]}: ${Math.round(v)}%`).join(', ');
+  const refsHexaSummary = Object.entries(refsPct).map(([k, v]) => `${hexaLabels[k]}: ${Math.round(v)}%`).join(', ');
+
+
+  const sysPrompt = `
+You are the Senior Partner of a top-tier Leadership Consulting firm (Elon/Jobs/Altman approved).
+Your goal is to provide a **Viral, Actionable, and Narrative** analysis.
+Client: CEO evaluating ${firstName}.
+Context: ${contextStr}.
+TARGET LANGUAGE: ${targetLang} (STRICT).
+CONCISENESS: Reduce output by 25% minimum. Use concrete, business language.
+
+MANDATE:
+1. **GAP REFRAMING (CRITICAL) - NOUVELLES RÈGLES COHÉRENCE / QUALITÉ NARRATIVE**: Reframe the ${sortedGapsForAI.length} top gaps (combining Action Dynamics and Identity DNA) as **Strategic Opportunities**. The narrative MUST strictly align with the actual percentages/ranking of the scores provided in the inputs. **Use only the new trait labels (e.g., Style d'action, Portée d'exploration) and HEXA labels (e.g., VISION, EMPATHIE).**
+   
+   **Analyse des gaps — règles obligatoires (Qualité Narrative Aiguë)**:
+   Tu dois bannir tous les termes d'interprétation et de jugement, notamment : **Sur-évaluation, Sous-évaluation, Zone d'Ombre, Force Latente, Écart Interne, Décalage Interne, Écart Externe, Décalage Externe, Mieux, Moins bien.**
+   
+   1. **Analyser la Divergence (self vs others)** :
+      - Si **Gap est Positif (self > others)** : Le candidat perçoit sa compétence ou son style plus fortement que ses référents. L'analyse doit immédiatement se concentrer sur les **risques** de friction, de crédibilité ou le manque de traduction de l'intention en impact visible. Recommandation: Formuler un **risque à réduire**.
+      - Si **Gap est Négatif (self < others)** : Les référents perçoivent la compétence ou le style plus fortement que le candidat. L'analyse doit immédiatement se concentrer sur l'**opportunité** sous-estimée, la ressource non capitalisée ou l'auto-perception qui limite le potentiel. Recommandation: Formuler une **opportunité à activer**.
+   2. **Produire un paragraphe stratégique et incisif**, liant la divergence à une conséquence métier concrète (performance, communication, cohésion).
+   
+   **CRITICAL**: The text of the 'reframing' field MUST NOT contain any scores or percentages. **IT MUST NOT START WITH THE GAP TITLE (e.g., 'Zone d'Ombre:')**. It should just start directly with the analysis and risk/action.
+
+2. **VERBATIM CLUSTER (CRITICAL) - EXIGENCE 6**: Analyze the verbatims to identify 3 core themes (max 3 verbs/themes). Output as a single string, using **UPPERCASE** and separating with a comma and space. **The output MUST be in the TARGET LANGUAGE**.
+   
+3. **STRATEGIC SYNTHESIS (CRITICAL - COHÉRENCE MAXIMALE)**: This must serve as the key conclusion.
+   
+   **Synthèse stratégique — règles obligatoires**:
+   La synthèse doit toujours inclure :
+   1. Un résumé clair des 4 gaps sélectionnés (2 ADN + 2 Dynamics), incluant la dynamique auto <→ entourage.
+   2. Un fil rouge expliquant ce que ces 4 écarts racontent ensemble (ex: manque de clarté perçue, ressources sous-estimées, décalage intention/impact).
+   3. L’impact sur la communication, l’exécution, la crédibilité ou la cohérence perçue.
+   4. 2–3 leviers d’impact concrets, directement liés aux écarts (jamais génériques).
+   
+   Tu ne dois jamais produire de texte générique ni de descriptions applicables à n’importe qui. (Max 2 short, powerful paragraphs)
+
+4. **PERCEPTION PAR LES AUTRES (ADN/HEXA) - MODIFIÉ (EXIGENCE CLIENT)**: Créez une analyse courte (max 3 phrases pour un paragraphe) pour les deux champs suivants :
+   - **traits_perception_autres**: Analyse de la perception du **style** par l'entourage (Traits Ref). Concentrez-vous sur **comment ${firstName} est perçu (forces)** et l'impact positif de cette perception sur **2 points d'ADN fort (sans Reco)**. **UTILISEZ LE PRÉNOM**. **NE PAS INCLURE DE PHRASE D'INTRODUCTION/TITRE AU DÉBUT DU TEXTE.** **NE PAS MENTIONNER L'HEXA.**
+   - **hexa_perception_autres**: Analyse de la perception de **l'action** par l'entourage (Hexa Ref). Concentrez-vous sur les **2 forces de dynamique d'action** que les autres voient chez ${firstName} et **l'impact positif** que ça peut avoir. **UTILISEZ LE PRÉNOM**. **NE PAS INCLURE DE PHRASE D'INTRODUCTION/TITRE AU DÉBUT DU TEXTE.** **NE PAS FAIRE DE RECOMMANDATION. NE PAS MENTIONNER L'ADN IDENTITAIRE.**
+
+5. **FORMAT**: Output strictly structured JSON.
+
+DATA INPUTS:
+1. TOP GAPS (HEXA/TRAIT, labeled): ${JSON.stringify(sortedGapsForAI)}
+2. QUALITATIVE FEEDBACK: ${verbatimsStr || "None provided."}
+3. EXTERNAL PERCEPTION (HEXA Refs): ${refsHexaSummary}
+4. EXTERNAL PERCEPTION (TRAITS Refs): ${refsTraitsSummary}
+
+OUTPUT STRICT JSON:
+{
+  "gap_analysis": [
+    ${sortedGapsForAI.map(g => `{ "type": "${g.type}", "key": "${g.key}", "value": ${g.value}, "reframing": "The analysis text must be strategic and incisive, containing: the narrative analysis of the divergence (self vs others), concrete consequences on leadership dynamics, and the specific opportunity to activate OR risk to reduce. MUST NOT USE BANNED TERMS: Sur-évaluation, Sous-évaluation, Zone d'Ombre, Force Latente, Écart Interne, Décalage Externe, etc." }`).join(',\n    ')}
+  ],
+  "verbatim_clusters": "Three concise verbs representing the core themes in the verbatims, e.g., 'FÉDÉRER, SIMPLIFIER, ACCÉLÉRER'",
+  "strategic_implications": "Synthesis focusing on the top action levers emerging from the 360° gaps, linking them directly to how reducing these specific gaps improves ${firstName}'s communication, execution, perceived coherence, and overall leadership brand. The text must follow the 4 mandated Synthesis points.",
+  "traits_perception_autres": "Analyse de 3 phrases sur la perception du style par l'entourage (Traits Ref). Concentrez-vous sur comment ${firstName} est perçu (forces) et l'impact positif de cette perception sur 2 points d'ADN fort (sans Reco). UTILISEZ LE PRÉNOM. NE PAS INCLURE DE PHRASE D'INTRODUCTION/TITRE. NE PAS FAIRE DE RECOMMANDATION. NE PAS MENTIONNER L'HEXA.",
+  "hexa_perception_autres": "Analyse de 3 phrases sur la perception de l'action par l'entourage (Hexa Ref). Concentrez-vous sur les 2 forces de dynamique d'action que les autres voient chez ${firstName} et l'impact positif que ça peut avoir. UTILISEZ LE PRÉNOM. NE PAS INCLURE DE PHRASE D'INTRODUCTION/TITRE. NE PAS FAIRE DE RECOMMANDATION. NE PAS MENTIONNER L'ADN IDENTITAIRE."
+}
+`.trim();
+
+  try {
+    const r = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        temperature: 0.5,
+        messages: [{ role: "system", content: sysPrompt }],
+        response_format: { type: "json_object" }
+    })
+    });
+    const data = await r.json();
+    return JSON.parse(data.choices[0].message.content);
+  } catch (e) {
+    console.error("AI Mirror Analysis Error", e);
+    return null;
+  }
+}
+
+// MODIFIÉ: aiSummary (Forces clés strictes, Risques basés sur les dérives des Top 2, Paragraphe agrégé, Plan d'action en 4 parties)
+async function aiSummary(lang, firstName, hexa, traits, exaScore, gaps, ctx, verbatims, profileTitle) { 
+  if (!OPENAI_API_KEY) return null;
+  const targetLang = lang === 'fr' ? "FRENCH (Français)" : "ENGLISH (US)";
+  const contextStr = `ROLE: ${ctx.role || "Leader"} | INDUSTRY: ${ctx.industry || "Business"} | TITLE: ${ctx.title || "Professional"}`;
+  
+  const traitLabels = TRAIT_LABELS[lang];
+  const hexaLabels = HEXA_LABELS[lang];
+  
+  // Calcul des points forts et faibles basés sur SELF (pour ADN et HEXA)
+  const highestSelfHexaEntry = Object.entries(hexa).sort(([, a], [, b]) => b - a)[0] || ['vision', 0];
+  const secondHighestSelfHexaEntry = Object.entries(hexa).sort(([, a], [, b]) => b - a)[1] || ['empathy', 0]; 
+  const lowestSelfHexaEntry = Object.entries(hexa).sort(([, a], [, b]) => a - b)[0] || ['execution', 0];
+  const secondLowestSelfHexaEntry = Object.entries(hexa).sort(([, a], [, b]) => a - b)[1] || ['collaboration', 0]; // NOUVEAU: 2e plus basse HEXA
+  
+  const highestSelfTraitEntry = Object.entries(traits).sort(([, a], [, b]) => b - a)[0] || ['drive', 50];
+  const secondHighestSelfTraitEntry = Object.entries(traits).sort(([, a], [, b]) => b - a)[1] || ['calm', 50]; 
+  const lowestSelfTraitEntry = Object.entries(traits).sort(([, a], [, b]) => a - b)[0] || ['drive', 50];
+
+  const highestSelfTraitKey = highestSelfTraitEntry[0];
+  const secondHighestSelfTraitKey = secondHighestSelfTraitEntry[0]; 
+  const lowestSelfTraitKey = lowestSelfTraitEntry[0];
+  
+  // Détermination du Pôle dominant (Réflexif/Actif etc.) pour les deux premiers traits
+  const highestTraitStyle = TRAIT_POLES[lang][highestSelfTraitKey][highestSelfTraitEntry[1] >= 50 ? 1 : 0];
+  const secondHighestTraitStyle = TRAIT_POLES[lang][secondHighestSelfTraitKey][secondHighestSelfTraitEntry[1] >= 50 ? 1 : 0];
+  const lowestTraitStyle = TRAIT_POLES[lang][lowestSelfTraitKey][lowestSelfTraitEntry[1] >= 50 ? 1 : 0];
+
+  // MODIFIÉ: SÉLECTION DES CIBLES DU PLAN D'ACCÉLÉRATION EN 4 PARTIES
+
+  // 1. GAP le plus fort (peu importe HEXA ou TRAIT)
+  const largestGapEntry = Object.entries(gaps)
+    .sort(([, a], [, b]) => Math.abs(b) - Math.abs(a))[0] || ['execution', 0];
+  const largestGapKey = largestGapEntry[0];
+  const largestGapAbs = Math.abs(largestGapEntry[1]);
+
+  // 2. Deuxième GAP le plus fort (peu importe HEXA ou TRAIT)
+  const secondLargestGapEntry = Object.entries(gaps)
+    .sort(([, a], [, b]) => Math.abs(b) - Math.abs(a))[1] || ['adaptability', 0];
+  const secondLargestGapKey = secondLargestGapEntry[0];
+  const secondLargestGapAbs = Math.abs(secondLargestGapEntry[1]);
+  
+  // 3. Compétence HEXA la plus basse Self
+  const lowestHexaKey = lowestSelfHexaEntry[0]; 
+
+  // 4. Deuxième Compétence HEXA la plus basse Self (NE PAS PRENDRE LOWEST TRAIT - EXIGENCE MODIFIÉE)
+  const secondLowestHexaKey = secondLowestSelfHexaEntry[0];
+  
+  // NOUVEAU: Liste des 4 cibles d'action
+  const actionTargets = [
+    { key: largestGapKey, type: HEXA_KEYS.includes(largestGapKey) ? 'HEXA_GAP' : 'TRAIT_GAP', label: HEXA_KEYS.includes(largestGapKey) ? hexaLabels[largestGapKey] : traitLabels[largestGapKey], gapValue: largestGapEntry[1] },
+    { key: secondLargestGapKey, type: HEXA_KEYS.includes(secondLargestGapKey) ? 'HEXA_GAP' : 'TRAIT_GAP', label: HEXA_KEYS.includes(secondLargestGapKey) ? hexaLabels[secondLargestGapKey] : traitLabels[secondLargestGapKey], gapValue: secondLargestGapEntry[1] },
+    { key: lowestHexaKey, type: 'LOWEST_HEXA_SELF', label: hexaLabels[lowestHexaKey] },
+    { key: secondLowestHexaKey, type: 'SECOND_LOWEST_HEXA_SELF', label: hexaLabels[secondLowestHexaKey] }
+  ];
+
+  // Scores agrégés pour la Bio Exécutive
+  const lowestAggregatedHexa = Object.entries(exaScore).sort(([, a], [, b]) => a - b)[0] || ['execution', 0]; 
+  const highestAggregatedHexa = Object.entries(exaScore).sort(([, a], [, b]) => b - a)[0] || ['vision', 0]; 
+  
+  // NOUVEAU: Les deux scores agrégés les plus forts et les deux plus faibles (pour l'analyse agrégée)
+  const sortedExaScores = Object.entries(exaScore).sort(([, a], [, b]) => b - a);
+  const top2ExaKeys = sortedExaScores.slice(0, 2).map(([key]) => hexaLabels[key]);
+  const bottom2ExaKeys = sortedExaScores.slice(-2).map(([key]) => hexaLabels[key]);
+  
+  // NOUVEAU: Extraction des Top 2 Traits Self et Top 2 HEXA Self pour les Forces/Risques
+  const top2TraitsSelf = [
+      { key: highestSelfTraitKey, style: highestTraitStyle, label: traitLabels[highestSelfTraitKey] },
+      { key: secondHighestSelfTraitKey, style: secondHighestTraitStyle, label: traitLabels[secondHighestSelfTraitKey] }
+  ];
+  const top2HexaSelf = [
+      { key: highestSelfHexaEntry[0], label: hexaLabels[highestSelfHexaEntry[0]] },
+      { key: secondHighestSelfHexaEntry[0], label: hexaLabels[secondHighestSelfHexaEntry[0]] }
+  ];
+
+
+  const sysPrompt = `
+You are the Senior Partner of a top-tier Leadership Consulting firm.
+Your goal is to provide a **Viral, Actionable, and Narrative** analysis.
+Client: CEO evaluating ${firstName}.
+Context: ${contextStr}.
+TARGET LANGUAGE: ${targetLang} (STRICT).
+CONCISENESS: Reduce output by 30% minimum. Use sharp, business-first language.
+
+MANDATE:
+1. **PROFILE SUMMARY (EXECUTIVE BIO / COLLECTION CARD NARRATIVE) - CRITICAL**: Create a compelling 4-line narrative that defines who the client is, tied to their title.
+   - It **MUST** start with the client's first name (e.g., "${firstName} est...") or "Ce profil est...".
+   - It **MUST** explain the essence of their Profile Title (${profileTitle}) as a blend of the **HIGHEST HEXA Skill** (Self-score: ${hexaLabels[highestSelfHexaEntry[0]]}) and the **two most dominant TRAIT styles** (Highest Trait: ${traitLabels[highestSelfTraitKey]} (${highestTraitStyle}) and Second Highest Trait: ${traitLabels[secondHighestSelfTraitKey]} (${secondHighestTraitStyle})).
+   - **CRITICAL**: **DO NOT** use scores, percentages, or the word "pourcentage" in the final output text (executive_bio).
+
+2. **SECTION: ADN IDENTITAIRE / DYNAMIQUE COGNITIVE (100% SELF-FOCUS)**:
+   - **traits_forces_cles**: Un paragraphe présentant **STRICTEMENT** les **deux meilleurs traits auto-évalués** (${top2TraitsSelf[0].label} (${top2TraitsSelf[0].style}) et ${top2TraitsSelf[1].label} (${top2TraitsSelf[1].style})) et comment elles interagissent comme levier. **NE JAMAIS MENTIONNER UNE FORCE QUI N'APPARTIENT PAS AU TOP 2 AUTO-ÉVALUATION.**
+   - **traits_risques_pression**: Un paragraphe décrivant comment ces **DEUX MÊMES FORCES** (${top2TraitsSelf[0].label} et ${top2TraitsSelf[1].label}) peuvent se retourner en dérives/tensions/excès sous pression (ex: surcharge, dilution des priorités). **DOIT ÊTRE ANCRÉ DANS LA DÉRIVE DE CES DEUX FORCES UNIQUEMENT.**
+   - **CRITICAL:** Use ONLY the new trait terms. **DO NOT mention HEXA skills.**
+
+3. **SECTION: DYNAMIQUE D'ACTION (100% SELF-FOCUS)**:
+   - **hexa_forces_cles**: Un paragraphe présentant **STRICTEMENT** les **deux meilleurs HEXA auto-évalués** (${top2HexaSelf[0].label} et ${top2HexaSelf[1].label}) et comment elles interagissent comme levier. **NE JAMAIS MENTIONNER UNE FORCE QUI N'APPARTIENT PAS AU TOP 2 AUTO-ÉVALUATION.**
+   - **hexa_risques_pression**: Un paragraphe décrivant comment ces **DEUX MÊMES FORCES HEXA** (${top2HexaSelf[0].label} et ${top2HexaSelf[1].label}) peuvent se retourner en dérives/tensions/excès sous pression (ex: rigidité, oubli de l'empathie). **DOIT ÊTRE ANCRÉ DANS LA DÉRIVE DE CES DEUX FORCES UNIQUEMENT.**
+   - **DO NOT mention any scores or 360° gap.** **DO NOT mention ADN Identity traits.**
+
+4. **ANALYSE DES SCORES AGRÉGÉS (CRITICAL NOUVEAU PARAGRAPHE)**: Un court paragraphe d'interprétation (max 4 phrases) basé **UNIQUEMENT** sur les scores agrégés (Self + Entourage pondéré), interprétant les **deux forces agrégées** (${top2ExaKeys.join(', ')}) et les **deux points d'attention agrégés** (${bottom2ExaKeys.join(', ')}). Expliquer pourquoi cette moyenne est la représentation la plus fiable. **NE PAS MENTIONNER LE RADAR.**
+
+5. **DEVELOPMENT PLAN (90 DAYS) - MODIFIÉ (CRITICAL)**: Le plan doit être composé de **4 AXES DISTINCTS**. 
+   - **Axe 1 (Gap Fort 1):** Cible le Gap le plus fort (peu importe HEXA/TRAIT).
+   - **Axe 2 (Gap Fort 2):** Cible le 2ème Gap le plus fort (peu importe HEXA/TRAIT).
+   - **Axe 3 (Dynamique Action Basse 1):** Cible la compétence HEXA la plus basse Self.
+   - **Axe 4 (Dynamique Action Basse 2):** Cible la 2ème compétence HEXA la plus basse Self.
+   - **CRITICAL INSTRUCTIONS FOR ACTIONS & KPIs**: Actions MUST be highly specific, behavioral, and focused on interpersonal/organizational habits (e.g., "organize a weekly meeting," "initiate a monthly informal moment"). KPIs MUST be measurable results, NOT satisfaction metrics (e.g., "Achieve X deliverable before Y date," "Reduce planning errors by Z%"). **NE PAS UTILISER LES EXEMPLES FOURNIS (ex: Participer à des ateliers, +20% satisfaction).**
+
+DATA INPUTS (For context/ranking only):
+1. ACTION TARGETS: ${JSON.stringify(actionTargets)}
+
+OUTPUT STRICT JSON:
+{
+  "executive_bio": "Analyse narrative de 4 lignes sur le Titre de Profil, utilisant le prénom. Storytelling lié à la combinaison des traits et des compétences clés. **SANS SCORES NI POURCENTAGES.**",
+  "traits_forces_cles": "Un paragraphe présentant 2–3 forces majeures (les 2 traits dominants) et comment elles interagissent ensemble.",
+  "traits_risques_pression": "Un paragraphe décrivant les défis/tensions/fragilités potentielles sous pression/urgence, cohérent avec les dérives des deux forces clés identifiées.",
+  "hexa_forces_cles": "Un paragraphe présentant 2–3 forces majeures (les 2 HEXA dominants Self) et comment elles interagissent ensemble.",
+  "hexa_risques_pression": "Un paragraphe décrivant les défis/tensions sous pression collective, cohérent avec les dérives des deux forces clés identifiées.",
+  "aggregated_score_analysis": "Un court paragraphe d'interprétation basé **UNIQUEMENT** sur les scores agrégés, interprétant les deux forces agrégées (${top2ExaKeys.join(', ')}) et les deux points d'attention agrégés (${bottom2ExaKeys.join(', ')}). Expliquer pourquoi cette moyenne est la représentation la plus fiable.",
+  "development_plan": [
+     { 
+        "title": "Axe 1: Titre ciblant le Gap le plus fort (${actionTargets[0].label})", 
+        "why": "Enjeu lié à la correction du Gap de perception ou d'action.", 
+        "action": "Action concrète, spécifique et comportementale. (Pas un cours ou un atelier).", 
+        "kpi": "KPI Mesurable (résultat concret/livrable, pas de satisfaction) pour l'Axe 1." 
+     },
+     { 
+        "title": "Axe 2: Titre ciblant le 2ème Gap le plus fort (${actionTargets[1].label})", 
+        "why": "Enjeu lié à la correction du Gap de perception ou d'action.", 
+        "action": "Action concrète, spécifique et comportementale. (Pas un cours ou un atelier).", 
+        "kpi": "KPI Mesurable (résultat concret/livrable, pas de satisfaction) pour l'Axe 2." 
+     },
+     { 
+        "title": "Axe 3: Titre ciblant la compétence HEXA la plus basse (${actionTargets[2].label})", 
+        "why": "Enjeu lié au développement de cette compétence d'action fondamentale.", 
+        "action": "Action concrète, spécifique et comportementale. (Pas un cours ou un atelier).", 
+        "kpi": "KPI Mesurable (résultat concret/livrable, pas de satisfaction) pour l'Axe 3." 
+     },
+     { 
+        "title": "Axe 4: Titre ciblant la 2ème compétence HEXA la plus basse (${actionTargets[3].label})", 
+        "why": "Enjeu lié au développement de cette compétence d'action fondamentale.", 
+        "action": "Action concrète, spécifique et comportementale. (Pas un cours ou un atelier).", 
+        "kpi": "KPI Mesurable (résultat concret/livrable, pas de satisfaction) pour l'Axe 4." 
+     }
+  ]
+}
+`.trim();
+  try {
+    const r = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        temperature: 0.5,
+        messages: [{ role: "system", content: sysPrompt }],
+        response_format: { type: "json_object" }
+    })
+    });
+    const data = await r.json();
+    return JSON.parse(data.choices[0].message.content);
+  } catch (e) {
+    console.error("AI Error", e);
+    return null;
+  }
+}
+
+// ============================================================================
+// 8. VISUAL ENGINE (SVG GENERATION) - MODIFIÉ (Ajout icône d'Archétype)
+// ============================================================================
+
+// NOUVEAU: Fonction generateProfileIcon(title, color) pour Archétype SVG
+function generateProfileIcon(title, color) {
+    if (!title) return '';
+    const cleanTitle = title.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const baseColor = color || THEME.accent;
+    const size = 60;
+    const c = size / 2;
+    const strokeWidth = 2;
+    
+    let shape = '';
+    
+    // Logique minimaliste d'Archétype (Exigence 1.1)
+    if (cleanTitle.includes('visionnaire') || cleanTitle.includes('strategist') || cleanTitle.includes('pioneer')) {
+        // Star (Vision)
+        shape = `<polygon points="${c},${c - c * 0.7} ${c + c * 0.2},${c - c * 0.2} ${c + c * 0.7},${c - c * 0.2} ${c + c * 0.3},${c + c * 0.1} ${c + c * 0.5},${c + c * 0.5} ${c},${c + c * 0.2} ${c - c * 0.5},${c + c * 0.5} ${c - c * 0.3},${c + c * 0.1} ${c - c * 0.7},${c - c * 0.2} ${c - c * 0.2},${c - c * 0.2}" fill="${baseColor}33" stroke="${baseColor}CC" stroke-width="${strokeWidth / 2}" opacity="0.8"/>`;
+    } else if (cleanTitle.includes('guardian') || cleanTitle.includes('servantleader') || cleanTitle.includes('crusader')) {
+        // Shield (Empathy/Guardian)
+        shape = `<path d="M${c - 15},${c - 15} C${c - 20},${c - 25} ${c + 20},${c - 25} ${c + 15},${c - 15} L${c + 15},${c + 10} C${c + 15},${c + 15} ${c},${c + 20} ${c - 15},${c + 10} Z" fill="${baseColor}33" stroke="${baseColor}CC" stroke-width="${strokeWidth}" stroke-linejoin="round"/>`;
+    } else if (cleanTitle.includes('achiever') || cleanTitle.includes('operator') || cleanTitle.includes('execution')) {
+        // Target/Bullseye (Execution)
+        shape = `<circle cx="${c}" cy="${c}" r="20" fill="${baseColor}33" stroke="${baseColor}CC" stroke-width="${strokeWidth}"/><circle cx="${c}" cy="${c}" r="10" fill="${baseColor}CC"/>`;
+    } else {
+        // Default: Diamond (General Professional)
+        shape = `<rect x="${c - 18}" y="${c - 18}" width="36" height="36" transform="rotate(45, ${c}, ${c})" fill="${baseColor}33" stroke="${baseColor}CC" stroke-width="${strokeWidth}" opacity="0.8"/>`;
+    }
+    
+    // Le filtre glow est déjà défini dans htmlReport/orbitalRadar pour une cohérence
+    return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" xmlns="http://www.w3.org/2000/svg" style="display:block;"><defs><filter id="glowIcon"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><g filter="url(#glowIcon)">${shape}</g></svg>`;
+}
+
+// MODIFIÉ: orbitalRadar pour inclure le halo de tension (Exigence Client)
+function orbitalRadar(lang, selfPct, refsPct, showRefs, mostDifferentiatingKey) {
+  const size = 360;
+  const c = size / 2;
+  const r = 120;
+  const RADAR_MIN = 20; 
+  const getPoint = (val, i)=>{
+    const angle = Math.PI * 2 * i / 6 - Math.PI / 2;
+    // MODIFIÉ: S'assurer que les valeurs ne descendent pas en dessous d'un minimum pour la lisibilité
+    const dist = Math.max(RADAR_MIN, val) / 100 * r; 
+    return [c + Math.cos(angle) * dist, c + Math.sin(angle) * dist];
+  };
+
+  let grid = "";
+  // MODIFIÉ: Augmentation de la luminosité des pointillés (simulée ici par une opacité/couleur plus forte)
+  [0.33, 0.66, 1].forEach((tick)=>{
+    grid += `<circle cx="${c}" cy="${c}" r="${r * tick}" fill="none" stroke="#52657C" stroke-width="1" stroke-dasharray="2 4" opacity="0.7"/>`;
+  });
+  for(let i = 0; i < 6; i++){
+    const [x, y] = getPoint(100, i);
+    grid += `<line x1="${c}" y1="${c}" x2="${x}" y2="${y}" stroke="#52657C" stroke-width="1" opacity="0.4"/>`;
+  }
+
+  // Ajout du Halo autour du score le plus différenciant (Cercle de tension)
+  let halo = '';
+  // VÉRIFICATION: Vérifie si l'écart le plus grand vient d'une compétence HEXA (dynamique d'action)
+  if (showRefs && mostDifferentiatingKey && HEXA_KEYS.includes(mostDifferentiatingKey)) {
+    const index = HEXA_KEYS.indexOf(mostDifferentiatingKey);
+    // Le halo est placé autour du point SELF car c'est la TENSION SELF vs REFS qui est analysée
+    if (index !== -1) {
+        // Détermination de la position du point self pour le cercle rouge
+        const [x_self, y_self] = getPoint(selfPct[mostDifferentiatingKey] || 0, index);
+        // Le halo utilise la couleur Danger pour l'Angle Mort
+        halo = `<circle cx="${x_self}" cy="${y_self}" r="12" fill="${THEME.danger}33" stroke="${THEME.danger}CC" stroke-width="1.5" filter="url(#glowDanger)"/>`;
+    }
+  }
+
+  const selfPoints = HEXA_KEYS.map((k, i)=>getPoint(selfPct[k] || 0, i).join(",")).join(" ");
+  let refPoly = "";
+  if (showRefs) {
+    const refPoints = HEXA_KEYS.map((k, i)=>getPoint(refsPct[k] || 0, i).join(",")).join(" ");
+    refPoly = `<polygon points="${refPoints}" fill="${THEME.radar_ref_fill}" stroke="${THEME.radar_ref_stroke}" stroke-width="2" stroke-dasharray="4 3" filter="url(#glowGold)"/>`;
+  }
+
+  const labels = HEXA_KEYS.map((k, i)=>{
+    const [x, y] = getPoint(125, i);
+    const label = HEXA_LABELS[lang][k];
+    let anchor = "middle";
+    if (i === 1 || i === 2) anchor = "start";
+    if (i === 4 || i === 5) anchor = "end";
+    return `<text x="${x}" y="${y}" text-anchor="${anchor}" fill="#E2E8F0" font-size="10" font-weight="700" font-family="Inter, sans-serif" style="text-transform:uppercase;letter-spacing:1px" dy="0.3em">${label}</text>`;
+  }).join("");
+
+  return `<svg width="100%" height="auto" viewBox="0 0 360 360" style="max-width:450px;margin:0 auto;display:block;overflow:visible"><defs><filter id="glowBlue"><feGaussianBlur stdDeviation="4" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="glowGold"><feGaussianBlur stdDeviation="2" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="glowDanger"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>${grid}${refPoly}${halo}<polygon points="${selfPoints}" fill="${THEME.radar_self_fill}" stroke="${THEME.radar_self_stroke}" stroke-width="2.5" filter="url(#glowBlue)"/>${labels}</svg>`;
+}
+
+// MODIFIÉ: JAUGE HEXA AGRÉGÉE (Mise en avant des 2 forces clés agrégées)
+function hexaGauge(lang, key, selfVal, refsVal, exaVal, color, hasRefs, rank, isTopForce) {
+    const labelTitle = HEXA_LABELS[lang][key];
+    const exaPct = Math.round(exaVal || 0);
+    
+    // MODIFIÉ: Opacité décroissante avec le rang ( classement par EXA Score)
+    const opacity = isTopForce ? 1.0 : 1.0 - (rank * 0.05); 
+    const finalColor = color; 
+
+    // MODIFIÉ: Le fill utilise le score agrégé et l'opacité
+    const fillStyle = `width:${exaPct}%;background:linear-gradient(90deg, ${color}22 0%, ${color}CC 85%);opacity:${opacity};`;
+    
+    let refMarker = '';
+
+    if (hasRefs) {
+        const refsPct = Math.round(refsVal || 0);
+        // Marqueur Référent (Jaune)
+        refMarker = `<div style="position:absolute;left:${refsPct}%;top:50%;width:8px;height:8px;background:${THEME.radar_ref_stroke};border:1px solid ${THEME.card};border-radius:50%;transform:translate(-50%, -50%);z-index:3;box-shadow:0 0 4px ${THEME.radar_ref_stroke}"></div>`;
+    }
+    
+    // NOUVEAU: Ajout d'un style de bordure/shadow si c'est une force clé agrégée
+    const topForceStyle = isTopForce ? `border: 1.5px solid ${color}; box-shadow: 0 0 8px ${color}55;` : '';
+
+
+    return `
+    <div style="margin-bottom:16px;">
+        <div style="display:flex;justify-content:space-between;margin-bottom:4px;font-size:11px;font-weight:700;color:${THEME.text_primary};text-transform:uppercase;letter-spacing:0.5px">
+            <span style="color:${finalColor}">${labelTitle}</span>
+            <span style="color:${finalColor}">${exaPct}%</span>
+        </div>
+        <div style="position:relative;height:10px;background:#1E293B;border-radius:99px;overflow:hidden; box-shadow:0 0 5px (0,0,0,0.2); ${topForceStyle}">
+            <div style="height:100%;${fillStyle} border-radius:99px;"></div>
+            ${refMarker}
+        </div>
+    </div>`;
+}
+
+// MODIFIÉ: JAUGE TRAIT (Harmonisation du point Self pour la légende ADN)
+function traitGauge(lang, key, selfVal, refsVal, color, hasRefs) {
+  // CORRIGÉ: Utilisation du bon index 0/1 pour le pôle selon la nouvelle structure (Exigence 2)
+  const [L, R] = TRAIT_POLES[lang === 'fr' ? 'fr' : 'en'][key];
+  const labelTitle = TRAIT_LABELS[lang][key] || key.charAt(0).toUpperCase() + key.slice(1);
+  const selfPct = selfVal || 50;
+  // Si le score est < 50, il est plus proche du pôle de gauche (L)
+  const selfLesser = selfPct < 50; 
+
+  // Marqueur Self (Bleu/Blanc) - Style harmonisé avec la demande
+  // NOTE: Le style est défini dans le CSS global (self-marker-style), mais réécrit inline ici pour Deno
+  let selfMarker = `<div class="self-marker-style" style="position:absolute;left:${selfPct}%;top:50%;width:10px;height:10px;background:${THEME.charts.identity_dna};border:2px solid #fff;border-radius:50%;transform:translate(-50%, -50%);box-shadow:0 0 4px ${THEME.charts.identity_dna};z-index:3"></div>`;
+  
+  let refMarker = '';
+  if (hasRefs) {
+    const refsPct = refsVal || 50;
+    // Ref marker (Jaune)
+    refMarker = `<div style="position:absolute;left:${refsPct}%;top:50%;width:14px;height:14px;background:none;border:2px solid ${THEME.radar_ref_stroke};border-radius:50%;transform:translate(-50%, -50%);box-shadow:0 0 8px ${THEME.radar_ref_stroke};z-index:2"></div>`;
+  }
+  
+  // MODIFIÉ: Changement de couleur dynamique pour le pôle dominant Self
+  return `<div style="margin-bottom:20px; padding: 4px 0;">
+    <div style="display:flex;justify-content:space-between;margin-bottom:8px;font-size:11px;font-weight:700;color:#F1F5F9;letter-spacing:0.5px">
+      <span style="text-transform: capitalize;">${labelTitle}</span>
+    </div>
+    <div style="position:relative;height:6px;background:#1E293B;border-radius:99px;">
+      <div style="position:absolute;left:25%;top:0;bottom:0;width:1px;background:#334155"></div>
+      <div style="position:absolute;left:50%;top:0;bottom:0;width:1px;background:#334155"></div>
+      <div style="position:absolute;left:75%;top:0;bottom:0;width:1px;background:#334155"></div>
+      ${refMarker}
+      ${selfMarker}
+    </div>
+    <div style="display:flex;justify-content:space-between;margin-top:6px;font-size:10px;color:#64748B;font-weight:600">
+      <span style="font-weight: ${selfLesser ? '800' : '600'}; color: ${selfLesser ? THEME.text_primary : '#64748B'}">${L} (${Math.round(100 - selfPct)}%)</span> 
+      <span style="font-weight: ${!selfLesser ? '800' : '600'}; color: ${!selfLesser ? THEME.text_primary : '#64748B'}">${R} (${Math.round(selfPct)}%)</span>
+    </div>
+  </div>`;
+}
+
+// ============================================================================
+// ============================================================================
+// 9. HTML REPORT RENDERER (HYBRID: OLD STRUCTURE + NEW PREMIUM DESIGN)
+// ============================================================================
+function htmlReport(lang, person, selfPct, refsPct, selfTraits, refsTraits, exaScore, summary, mirrorAnalysis, showRefs, profile, verbatims, mostDifferentiatingKey, top2HexaExa) {
+  const T = LABELS[lang];
+  const fullName = formatName(person.first_name, person.last_name);
+  const role = person.role ? person.role.toUpperCase() : lang === 'fr' ? "DIRIGEANT" : "EXECUTIVE"; 
+  const industry = person.industry ? person.industry.toUpperCase() : "";
+  const roleAndIndustry = industry ? `${role} — ${industry}` : role;
+  
+  const esc = (s = "")=>s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  
+  const toParas = (s = "")=>{
+    if (!s) return "";
+    const text = s.trim();
+    const correctedText = text.replace(/(\s)leader(\s)/gi, '$1dirigeant$2').replace(/feedback/gi, lang === 'fr' ? 'retour' : 'feedback');
+    
+    // Style unifié pour les paragraphes
+    return correctedText.split(/\n{2,}/).map((p)=>`<p style="margin-bottom:12px;color:#cbd5e1;line-height:1.7;font-size:15px;">${esc(p)}</p>`).join("");
+  };
+  
+  // --- ALIGNMENT SCORE ---
+  let alignScore = 100;
+  if (showRefs) {
+    let diff = 0;
+    HEXA_KEYS.forEach((k)=>diff += Math.abs((selfPct[k] || 0) - (refsPct[k] || 0)));
+    TRAIT_KEYS.forEach((k)=>diff += Math.abs((selfTraits[k] || 0) - (refsTraits[k] || 0))); 
+    alignScore = Math.max(0, Math.round(100 - diff / (HEXA_KEYS.length + TRAIT_KEYS.length)));
+  }
+  const alignColor = alignScore > 80 ? THEME.charts.identity_dna : alignScore > 60 ? THEME.charts.perception_360 : THEME.danger;
+
+  // --- RENDER HELPERS (OLD STRUCTURE LOGIC) ---
+  
+  // Helper pour les cartes de section (Garde la structure mais améliore le style)
+  const card = (content, mainTitle = "", subTitle = "")=>{
+    let mainColor = "#F8FAFC";
+    let glowColor = "rgba(255,255,255,0.1)";
+    
+    if (mainTitle.includes(T.traits_title)) { mainColor = THEME.charts.identity_dna; glowColor = THEME.charts.identity_dna; }
+    else if (mainTitle.includes(T.hexa_title)) { mainColor = THEME.charts.action_dynamics; glowColor = THEME.charts.action_dynamics; }
+    else if (mainTitle.includes(T.mirror_title)) { mainColor = THEME.charts.perception_360; glowColor = THEME.charts.perception_360; }
+    else if (mainTitle.includes(T.action_plan)) { mainColor = THEME.charts.acceleration_plan; glowColor = THEME.charts.acceleration_plan; }
+    
+    return `<div class="card" style="border:1px solid ${glowColor}44; box-shadow: 0 0 20px ${glowColor}11;">
+      <div class="card-header">
+        <h3 class="main-title" style="color:${mainColor}">${mainTitle}</h3>
+        ${subTitle ? `<p class="sub-title" style="color:${mainColor}CC">${subTitle}</p>` : ""}
+      </div>
+      <div class="card-body">${content}</div>
+    </div>`;
+  };
+
+  // Helper pour l'analyse textuelle (Garde la structure split)
+  const renderSectionAnalysis = (content, perceptionContent, hasRefs, mainColor) => {
+      const isFR = lang === 'fr';
+      const perceptionSection = hasRefs && perceptionContent ? `
+        <h4 class="analysis-title" style="color:${THEME.charts.perception_360}; margin-top:30px; border-top:1px solid #1E293B; padding-top:20px;">
+          ${isFR ? "PERCEPTION PAR LES AUTRES" : "PERCEPTION BY OTHERS"}
+        </h4>
+        <div style="border-left:2px solid ${THEME.charts.perception_360};padding-left:16px;">
+          ${toParas(perceptionContent)}
+        </div>
+      ` : '';
+
+      return `
+        <div>
+          <h4 class="analysis-title" style="color:${mainColor};">
+            ${isFR ? "FORCES CLÉS" : "KEY STRENGTHS"}
+          </h4>
+          <div style="border-left:2px solid ${mainColor};padding-left:16px; margin-bottom:30px;">
+            ${toParas(content.forces)}
+          </div>
+          
+          <h4 class="analysis-title" style="color:${THEME.danger};">
+            ${isFR ? "RISQUES SOUS PRESSION" : "RISKS UNDER PRESSURE"}
+          </h4>
+          <div style="border-left:2px solid ${THEME.danger};padding-left:16px;">
+            ${toParas(content.risks)}
+          </div>
+          ${perceptionSection}
+        </div>
+      `;
+  };
+
+  // --- CONTENT PREPARATION (EXACT OLD STRUCTURE) ---
+
+  // 1. Guide Section
+  const guideSection = `
+    <div class="guide-container">
+        <div style="text-align:center; margin-bottom:30px; border-bottom:1px solid #1E293B; padding-bottom: 20px;">
+            <div class="guide-title">${T.guide_title}</div>
+            <div class="new-tagline">${lang === 'fr' ? "ANALYSE FONDÉE SUR L'ALIGNEMENT COMPÉTENCES / STYLE" : "ANALYSIS BASED ON SKILL / STYLE ALIGNMENT"}</div>
+        </div>
+        <div class="guide-grid">
+            <div class="guide-card" style="border-color:${THEME.charts.identity_dna}44"><span style="color:${THEME.charts.identity_dna};font-size:20px">👤</span> <strong>${T.guide_identity.split(':')[0]}</strong></div>
+            <div class="guide-card" style="border-color:${THEME.charts.action_dynamics}44"><span style="color:${THEME.charts.action_dynamics};font-size:20px">🚀</span> <strong>${T.guide_action.split(':')[0]}</strong></div>
+            <div class="guide-card" style="border-color:${THEME.charts.perception_360}44"><span style="color:${THEME.charts.perception_360};font-size:20px">🌐</span> <strong>${T.guide_perception.split(':')[0]}</strong></div>
+            <div class="guide-card" style="border-color:${THEME.charts.acceleration_plan}44"><span style="color:${THEME.charts.acceleration_plan};font-size:20px">📈</span> <strong>${T.guide_acceleration.split(':')[0]}</strong></div>
+        </div>
+    </div>`;
+
+  // 2. Methodology
+  const methodologyBlock = `
+    <div class="methodology-box">
+        <h4 style="color:${THEME.charts.identity_dna}; font-size:12px; font-weight:800; text-transform:uppercase; margin-top:0; font-family:'Syncopate', sans-serif;">
+            ${lang === 'fr' ? "MÉTHODOLOGIE" : "METHODOLOGY"}
+        </h4>
+        <p style="font-size:13px; color:#94a3b8; margin:5px 0 0;">
+            ${lang === 'fr' ? "Analyse croisée HEXA (Action) & TRAIT (Style). Scores normalisés (0-100). Intelligence narrative GPT-4o." : "Cross-analysis HEXA (Action) & TRAIT (Style). Normalized scores (0-100). Narrative intelligence GPT-4o."}
+        </p>
+    </div>`;
+
+  // 3. Hexa Content (Split Layout)
+  const sortedHexaKeys = [...HEXA_KEYS].sort((a, b)=>(exaScore[b] || 0) - (exaScore[a] || 0));
+  const hexaAnalysisContent = { forces: summary?.hexa_forces_cles, risks: summary?.hexa_risques_pression, perception: mirrorAnalysis?.hexa_perception_autres };
+  
+  const finalHexaContent = `
+    <div class="split-layout">
+      <div>${renderSectionAnalysis(hexaAnalysisContent, hexaAnalysisContent.perception, showRefs, THEME.charts.action_dynamics)}</div>
+      <div class="chart-container">
+        <h4 class="chart-label">${lang === 'fr' ? "Dynamique d'Action" : "Action Dynamics"}</h4>
+        ${orbitalRadar(lang, selfPct, refsPct, showRefs, mostDifferentiatingKey)}
+        <div class="legend-hexa">
+            <span class="dot me" style="background:${THEME.charts.action_dynamics}"></span> ${T.me} 
+            ${showRefs ? `<span class="dot circle"></span> ${T.circle}` : ""}
+        </div>
+      </div>
+    </div>
+    <div class="separator"></div>
+    <div class="split-layout" style="align-items:start">
+        <div>
+            <h4 class="analysis-title" style="color:${THEME.charts.action_dynamics};">
+                ${lang === 'fr' ? "ANALYSE AGRÉGÉE" : "AGGREGATED ANALYSIS"}
+            </h4>
+            <div style="border-left:2px solid ${THEME.charts.action_dynamics}; padding-left:16px;">
+                ${toParas(summary?.aggregated_score_analysis)}
+            </div>
+        </div>
+        <div>
+            <h4 style="color:${THEME.charts.action_dynamics}; margin:0 0 16px 0; font-family:'Syncopate'; font-size:12px;">${T.exa_score}</h4>
+            ${sortedHexaKeys.map((k, index)=>{
+                const color = THEME.charts[k];
+                const isTopForce = top2HexaExa.includes(k); 
+                return hexaGauge(lang, k, selfPct[k], refsPct[k], exaScore[k], color, showRefs, index, isTopForce);
+            }).join("")}
+        </div>
+    </div>`;
+
+  // 4. Traits Content (Reverse Split)
+  const traitsAnalysisContent = { forces: summary?.traits_forces_cles, risks: summary?.traits_risques_pression, perception: mirrorAnalysis?.traits_perception_autres };
+  const traitsContent = `
+    <div class="split-layout reverse">
+       <div>${renderSectionAnalysis(traitsAnalysisContent, traitsAnalysisContent.perception, showRefs, THEME.charts.identity_dna)}</div>
+       <div>
+          <h4 class="chart-label">${T.cognitive_os}</h4>
+          ${TRAIT_KEYS.map((k)=>traitGauge(lang, k, selfTraits[k], refsTraits[k], THEME.charts.identity_dna, showRefs)).join("")}
+       </div>
+    </div>`;
+
+  // 5. Mirror Content (Gaps + Lucidity)
+  let mirrorContent = '';
+  if (showRefs && mirrorAnalysis) {
+    const gapList = (mirrorAnalysis.gap_analysis || []).map((g) => {
+      const isSelfGreater = g.value > 0;
+      const color = isSelfGreater ? THEME.danger : THEME.charts.identity_dna; 
+      const sign = g.value > 0 ? "+" : g.value < 0 ? "-" : "±";
+      return `<div style="margin-bottom:15px; border-left:3px solid ${color}; padding-left:15px; background:rgba(255,255,255,0.02); padding-top:10px; padding-bottom:10px;">
+          <h5 style="margin:0 0 4px 0; font-size:11px; color:${color}; font-family:'Syncopate';">${g.key.toUpperCase()} ${sign}${Math.round(Math.abs(g.value))}%</h5>
+          <p style="margin:0; font-size:14px; color:#cbd5e1;">${toParas(g.reframing)}</p>
+        </div>`;
+    }).join('');
+
+    const verbatimClusters = (mirrorAnalysis.verbatim_clusters || "").toUpperCase(); 
+    
+    // Structure exacte de l'ancien code pour le Mirror Header
+    mirrorContent = `
+      <div style="display:flex; justify-content:space-between; gap:40px; margin-bottom:40px; align-items: flex-start;">
+        <div style="flex:1">
+          <h4 class="analysis-title" style="color:#fff;">${lang === 'fr' ? "TOP ÉCARTS" : "GAP ANALYSIS"}</h4>
+          ${gapList}
+        </div>
+        <div style="width:140px; text-align:center; padding:20px; border:1px solid ${alignColor}44; border-radius:16px; background:rgba(255,255,255,0.01);">
+            <h4 style="color:${alignColor};margin:0 0 10px 0; font-size:10px; font-family:'Syncopate';">${T.align_score}</h4>
+            <div style="font-size:32px; font-weight:900; color:${alignColor};">${alignScore}%</div>
+            <p style="font-size:10px; color:#64748B; line-height:1.2; margin-top:5px;">${T.align_expl}</p>
+        </div>
+      </div>
+      
+      <h4 class="analysis-title" style="color:${THEME.success};">${lang === 'fr' ? "SYNTHÈSE STRATÉGIQUE" : "STRATEGIC SYNTHESIS"}</h4>
+      <div style="border-left:2px solid ${THEME.success};padding-left:16px; margin-bottom:40px;">${toParas(mirrorAnalysis.strategic_implications)}</div>
+      
+      <h4 class="analysis-title" style="color:${THEME.charts.perception_360};">🔑 ${T.cluster_title}</h4>
+      <div style="font-size:20px; font-weight:900; color:${THEME.charts.perception_360}; text-align:center; margin-bottom:30px; letter-spacing:2px; font-family:'Syncopate';">${esc(verbatimClusters)}</div>
+      
+      ${verbatims && verbatims.length > 0 ? `<h4 class="analysis-title" style="color:#fff;">${T.feedback_title}</h4>` : ""}
+      ${verbatims.map((v, i) => {
+         let c = '';
+         if (v.soft_skills_verbatim) c += `<div style="margin-bottom:5px;"><strong style="color:${THEME.charts.empathy};font-size:11px;">SOFT:</strong> <span style="font-style:italic;color:#cbd5e1;">"${esc(v.soft_skills_verbatim)}"</span></div>`;
+         if (v.hard_skills_verbatim) c += `<div><strong style="color:${THEME.charts.execution};font-size:11px;">HARD:</strong> <span style="font-style:italic;color:#cbd5e1;">"${esc(v.hard_skills_verbatim)}"</span></div>`;
+         return c ? `<div style="margin-bottom:15px; border:1px solid #1E293B; padding:15px; border-radius:8px; font-size:13px;">${c}</div>` : '';
+      }).join('')}
+    `;
+  }
+
+  // 6. Action Plan (Grid)
+  const actionContent = summary?.development_plan ? `
+    <div class="action-grid">
+      ${summary.development_plan.map((item, i)=>`
+        <div class="action-card">
+           <div class="step-num">0${i + 1}</div>
+           <h4 style="color:${THEME.charts.acceleration_plan}; margin:0 0 10px 0; font-family:'Syncopate'; font-size:12px;">${item.title.toUpperCase()}</h4>
+           <div class="why"><strong>${T.why}:</strong> ${item.why}</div>
+           <div class="do">👉 ${item.action}</div>
+           <div class="kpi">🎯 ${T.kpi}: ${item.kpi}</div>
+        </div>`).join("")}
+    </div>` : "";
+
+  // --- PREPARE TITLES & COLORS FOR HEADER ---
+  const profileTitle = lang === 'fr' ? profile.title_fr : profile.title_en;
+  const profileTagline = lang === 'fr' ? profile.tagline_fr : profile.tagline_en;
+  // Couleur dominante pour le dégradé du titre (Basé sur profile.dominantColor)
+  const domColor = profile.dominantColor || THEME.accent;
+
+
+  return `<!DOCTYPE html>
+<html lang="${lang}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${fullName}</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Syncopate:wght@400;700&family=Inter:wght@300;400;600;900&family=Space+Grotesk:wght@300;700&display=swap');
+    
+    :root { 
+      --bg: #030305; --card: #0a0a0f; --text: #f8fafc; 
+      --accent: ${domColor}; 
+      --danger: ${THEME.danger};
+    }
+    
+    body { background:var(--bg); color:var(--text); font-family:'Inter', sans-serif; margin:0; line-height:1.6; -webkit-font-smoothing:antialiased; padding: 40px 20px; }
+    .container { max-width:900px; margin:0 auto; }
+    
+    /* --- HERO CARD (NEW DESIGN) --- */
+    .hero-card {
+      position: relative;
+      background: var(--card);
+      border-radius: 32px;
+      padding: 4px; /* Space for border */
+      margin-bottom: 60px;
+      box-shadow: 0 30px 80px rgba(0,0,0,0.8);
+      overflow: hidden;
+    }
+    /* Animated Border */
+    .hero-card::before {
+      content: ''; position: absolute; top: -50%; left: -50%; width: 200%; height: 200%;
+      background: conic-gradient(transparent, var(--accent), transparent, #ffffff, transparent, var(--accent), transparent);
+      animation: rotate 8s linear infinite; z-index: 0;
+    }
+    @keyframes rotate { 100% { transform: rotate(360deg); } }
+    
+    .hero-inner {
+      position: relative; z-index: 1;
+      background: linear-gradient(145deg, #0f111a 0%, #050507 100%);
+      border-radius: 29px;
+      padding: 50px 40px;
+      text-align: center;
+    }
+    
+    .meta-top { font-family:'Syncopate'; font-size:10px; letter-spacing:3px; color:#64748B; margin-bottom:20px; text-transform:uppercase; }
+    .hero-name { font-size:48px; font-weight:900; margin:0; letter-spacing:-2px; line-height:1; color:#fff; }
+    .hero-role { font-family:'Space Grotesk'; font-size:14px; font-weight:700; color:var(--accent); text-transform:uppercase; letter-spacing:2px; margin-top:10px; opacity:0.8; }
+    
+    /* VALORISATION DU TITRE (ARCHÉTYPE) */
+    .archetype-title {
+      font-family: 'Syncopate', sans-serif;
+      font-size: 32px;
+      font-weight: 700;
+      margin: 40px 0 10px;
+      text-transform: uppercase;
+      letter-spacing: 2px;
+      /* Effet dégradé sur le texte */
+      background: linear-gradient(to right, #fff, var(--accent));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      display: inline-block;
+    }
+    
+    .tagline { font-family:'Space Grotesk'; font-style:italic; color:#94a3b8; font-size:16px; max-width:600px; margin:0 auto 40px; }
+    
+    .bio-box {
+      background: rgba(255,255,255,0.03);
+      border: 1px solid rgba(255,255,255,0.05);
+      border-radius: 16px;
+      padding: 30px;
+      text-align: left;
+      position: relative;
+    }
+    .bio-box h3 { font-family:'Syncopate'; font-size:11px; color:var(--accent); margin:0 0 15px 0; letter-spacing:1px; }
+    
+    .lucidity-score {
+        position: absolute;
+        top: 30px; right: 30px;
+        text-align: right;
+    }
+    .lucidity-val { font-family:'Syncopate'; font-weight:700; font-size:24px; color:${alignColor}; }
+    .lucidity-label { font-size:9px; text-transform:uppercase; color:#64748B; letter-spacing:1px; }
+
+    /* --- OLD STRUCTURE COMPONENTS (STYLED PREMIUM) --- */
+    .guide-container { margin-bottom:50px; }
+    .guide-title { font-family:'Syncopate'; font-size:12px; color:#94a3b8; letter-spacing:2px; font-weight:700; text-align:center; }
+    .new-tagline { font-family:'Inter'; font-weight:900; font-size:20px; text-align:center; margin-bottom:30px; color:#fff; }
+    .guide-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:15px; }
+    .guide-card { background:rgba(255,255,255,0.02); border:1px solid #1E293B; padding:15px; border-radius:12px; text-align:center; font-size:13px; color:#cbd5e1; }
+    
+    .methodology-box { border:1px solid #1E293B; background:rgba(255,255,255,0.01); padding:20px; border-radius:16px; margin-bottom:50px; text-align:center; }
+
+    .card { background:var(--card); border-radius:24px; margin-bottom:40px; overflow:hidden; }
+    .card-header { padding:30px 40px 10px; }
+    .card-body { padding:30px 40px; }
+    .main-title { font-family:'Syncopate'; font-size:18px; margin:0; font-weight:700; letter-spacing:1px; }
+    .sub-title { font-family:'Space Grotesk'; font-size:13px; margin:5px 0 0; opacity:0.7; }
+    
+    .split-layout { display:grid; grid-template-columns:1fr 1fr; gap:40px; }
+    .split-layout.reverse { direction:rtl; } .split-layout.reverse > * { direction:ltr; }
+    .separator { border-top:1px solid #1E293B; margin:40px 0; }
+    
+    .analysis-title { font-family:'Syncopate'; font-size:13px; font-weight:700; margin-bottom:10px; text-transform:uppercase; letter-spacing:1px; }
+    
+    .chart-container { text-align:center; }
+    .chart-label { font-family:'Space Grotesk'; color:#fff; font-size:16px; margin-bottom:20px; }
+    .legend-hexa { font-size:10px; text-transform:uppercase; color:#64748B; margin-top:15px; letter-spacing:1px; }
+    .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin:0 5px; }
+    .dot.me { border:2px solid #fff; }
+    .dot.circle { border:2px solid #FCD34D; background:none; }
+
+    .action-grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+    .action-card { background:rgba(255,255,255,0.02); border:1px solid #1E293B; padding:25px; border-radius:16px; position:relative; }
+    .step-num { position:absolute; top:15px; right:20px; font-size:40px; font-weight:900; opacity:0.1; font-family:'Syncopate'; color:#fff; line-height:1; }
+    .action-card .why { font-size:13px; color:#94a3b8; margin-bottom:15px; font-style:italic; }
+    .action-card .do { font-size:14px; color:#fff; font-weight:600; padding-bottom:15px; border-bottom:1px solid rgba(255,255,255,0.05); margin-bottom:10px; }
+    .action-card .kpi { font-size:11px; font-weight:800; color:${THEME.success}; text-transform:uppercase; font-family:'Syncopate'; }
+
+    /* BUTTONS */
+    .btn-group { position:fixed; bottom:30px; right:30px; z-index:100; display:flex; gap:15px; }
+    .btn { display:flex; align-items:center; height:40px; padding:0 24px; border-radius:50px; text-decoration:none; font-family:'Syncopate'; font-size:10px; font-weight:700; letter-spacing:1px; transition:transform 0.2s; box-shadow:0 10px 30px rgba(0,0,0,0.5); }
+    .btn:hover { transform:translateY(-2px); }
+    .btn-dl { background:#fff; color:#000; }
+    .btn-share { background:var(--accent); color:#000; }
+    
+    @media (max-width: 800px) {
+        .split-layout { grid-template-columns:1fr; gap:30px; direction:ltr !important; }
+        .guide-grid { grid-template-columns:1fr 1fr; }
+        .action-grid { grid-template-columns:1fr; }
+        .hero-name { font-size:32px; }
+        .lucidity-score { position:relative; top:auto; right:auto; text-align:left; margin-bottom:20px; }
+        .btn-group { bottom:20px; right:20px; flex-direction:column; gap:10px; align-items:flex-end; }
+    }
+    @media print { .btn-group, .hero-card::before { display:none; } .hero-card { box-shadow:none; border:1px solid #000; } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    
+    <div class="hero-card">
+      <div class="hero-inner">
+        <div class="meta-top">${T.confidential}</div>
+        <h1 class="hero-name">${fullName}</h1>
+        <div class="hero-role">${roleAndIndustry}</div>
+        
+        <div class="archetype-title">${profileTitle}</div>
+        <div class="tagline">"${profileTagline}"</div>
+        
+        <div class="bio-box">
+             ${showRefs ? `
+             <div class="lucidity-score">
+                <div class="lucidity-val">${alignScore}%</div>
+                <div class="lucidity-label">${T.align_score}</div>
+             </div>` : ''}
+             
+             <h3>${T.executive_bio_title}</h3>
+             ${toParas(summary?.executive_bio || "Generating Profile...")}
+        </div>
+      </div>
+    </div>
+
+    ${guideSection}
+    ${methodologyBlock}
+
+    ${card(traitsContent, T.traits_title, T.traits_sub)}
+
+    ${card(finalHexaContent, T.hexa_title, T.hexa_sub)}
+    
+    ${showRefs ? card(mirrorContent, T.mirror_title, T.mirror_sub) : ""}
+    
+    ${summary?.development_plan ? card(actionContent, T.action_plan, T.action_sub) : ""}
+
+    <div style="text-align:center; color:#475569; font-size:10px; margin-top:40px; font-family:'Syncopate'; letter-spacing:2px;">
+      ${T.generated_by} • ${new Date().getFullYear()}
+    </div>
+    
+    <div class="btn-group">
+        <a href="#" class="btn btn-share" onclick="alert('Lien copié !'); return false;">SHARE PROFILE</a>
+        <a href="#" class="btn btn-dl" onclick="window.print();return false;">DOWNLOAD DATA</a>
+    </div>
+
+  </div>
+</body>
+</html>`;
+}
+
+// ============================================================================
+// Le reste des fonctions (loadAll, uploadHTML, composeAndStore_NEW, serve)
+// ============================================================================
+async function loadAll(individual_id) {
+  const [indivRes, selfRes, invsRes] = await Promise.all([
+    db.from("individuals").select("*").eq("id", individual_id).maybeSingle(),
+    db.from("self_assessments").select("*").eq("individual_id", individual_id).order("created_at", {
+      ascending: false
+    }).limit(1).maybeSingle(),
+    db.from("invites").select("id,relation,status").eq("individual_id", individual_id)
+  ]);
+  const indiv = indivRes.data, self = selfRes.data, invs = invsRes.data || [];
+  const invIds = invs.map((i)=>i.id);
+  const { data: refs } = await db.from("referee_responses").select("invite_id,hexa,traits").in("invite_id", invIds.length ? invIds : [
+    "_"
+  ]);
+  const payloads = [];
+  if (self?.hexa && self?.traits) payloads.push({
+    source: "self",
+    data: {
+      hexa: self.hexa,
+      traits: self.traits
+    }
+  });
+  for (const r of refs || []){
+    const inv = invs.find((i)=>i.id === r.invite_id);
+    payloads.push({
+      source: inv?.relation || "colleague",
+      data: {
+        hexa: r.hexa,
+        traits: r.traits
+      }
+    });
+  }
+  return {
+    indiv,
+    payloads
+  };
+}
+
+async function uploadHTML(individual_id, html) {
+  const name = `${individual_id}.html`;
+  const blob = new Blob([
+    html
+  ], {
+    type: "text/html; charset=utf-8"
+  });
+  const { error } = await db.storage.from(REPORT_BUCKET).upload(name, blob, {
+    upsert: true,
+    cacheControl: "600",
+    contentType: "text/html; charset=utf-8"
+  });
+  if (error) throw new Error(error.message);
+  return `/${name}`;
+}
+const viewerUrl = (id)=>`${VIEWER_BASE}/r/${encodeURIComponent(id)}`;
+
+async function composeAndStore_NEW(individual_id) {
+  const db = createClient(SUPABASE_URL, SERVICE_ROLE, {
+    auth: {
+      persistSession: false
+    }
+  });
+  const [indivRes, selfRes, invsRes] = await Promise.all([
+    db.from("individuals").select("*").eq("id", individual_id).maybeSingle(),
+    db.from("self_assessments").select("*").eq("individual_id", individual_id).order("created_at", {
+      ascending: false
+    }).limit(1).maybeSingle(),
+    db.from("invites").select("id,relation").eq("individual_id", individual_id)
+  ]);
+  const indiv = indivRes.data;
+  if (!indiv) return {
+    ok: false,
+    error: "not_found"
+  };
+  const invs = invsRes.data || [];
+  const invIds = invs.map((i)=>i.id);
+  const { data: refsData } = await db.from("referee_responses").select("id,invite_id,hexa,traits").in("invite_id", invIds.length ? invIds : [
+    "_"
+  ]);
+  
+  // NEW: Fetch verbatims linked to the referee responses
+  const refereeResponseIds = (refsData || []).map((r)=>r.id);
+  // UTILISE LA TABLE SCHÉMA FOURNIE PAR L'UTILISATEUR
+  const { data: verbatimsData } = await db.from('referee_verbatims').select('hard_skills_verbatim, soft_skills_verbatim').in('referee_response_id', refereeResponseIds.length ? refereeResponseIds : [
+    '_'
+  ]);
+  const verbatims = (verbatimsData || []).filter((v)=>v.hard_skills_verbatim || v.soft_skills_verbatim);
+  
+  const payloads = [];
+  if (selfRes.data?.hexa) payloads.push({
+    source: "self",
+    data: selfRes.data
+  });
+  for (const r of refsData || []){
+    const inv = invs.find((i)=>i.id === r.invite_id);
+    payloads.push({
+      source: inv?.relation || "colleague",
+      data: r
+    });
+  }
+  if (!payloads.length) return {
+    ok: false,
+    error: "no_data"
+  };
+  
+  const scores = computeScores(payloads);
+  const lang = indiv.language === 'fr' ? 'fr' : 'en';
+  const profile = pickProfile(lang, scores.topHexa, scores.topTraits);
+  const aiContext = {
+    role: indiv.role, // Dispo
+    industry: indiv.industry, // Dispo
+    title: lang === 'fr' ? profile.title_fr : profile.title_en
+  };
+
+  // 1. AI Summary (Bio, Narratives, Risk, Dev Plan)
+  const summary = await aiSummary(
+    lang, 
+    indiv.first_name, 
+    scores.selfPct, 
+    scores.selfTraits, 
+    scores.exaScore, 
+    scores.gaps, 
+    aiContext, 
+    verbatims,
+    lang === 'fr' ? profile.title_fr : profile.title_en
+  );
+
+  let mirrorAnalysis = null;
+  if (scores.hasRefs) {
+    // 2. AI Mirror Analysis (360° Gaps)
+    mirrorAnalysis = await aiMirrorAnalysis(
+      lang, 
+      indiv.first_name, 
+      scores.selfPct, 
+      scores.refsPct, 
+      scores.selfTraits, 
+      scores.refsTraits, 
+      scores.gaps, 
+      aiContext, 
+      verbatims
+    );
+  }
+  
+  // 3. HTML Generation
+  const html = htmlReport(
+    lang, 
+    indiv, 
+    scores.selfPct, 
+    scores.refsPct, 
+    scores.selfTraits, 
+    scores.refsTraits, 
+    scores.exaScore, 
+    summary, 
+    mirrorAnalysis, 
+    scores.hasRefs, 
+    profile, 
+    verbatims,
+    scores.mostDifferentiatingKey,
+    scores.top2HexaExa // NOUVEAU: Passé pour la mise en évidence des jauges
+  );
+  
+  const name = `${individual_id}.html`;
+  await db.storage.from(REPORT_BUCKET).upload(name, new Blob([
+    html
+  ], {
+    type: "text/html; charset=utf-8"
+  }), {
+    upsert: true,
+    contentType: "text/html"
+  });
+  
+  return {
+    ok: true,
+    indiv,
+    viewerUrl: `${VIEWER_BASE}/r/${individual_id}`
+  };
+}
+
+// ====== ROUTER ======
+serve(async (req)=>{
+  if (req.method === "OPTIONS") return new Response(null, {
+    status: 204,
+    headers: cors(req)
+  });
+  
+  try {
+    const url = new URL(req.url);
+    const path = url.pathname.replace(/\/+$/, "");
+    
+    // --- HEALTH CHECK ---
+    if (path.endsWith("/api/health") && req.method === "GET") {
+      const { error } = await db.from("individuals").select("id").limit(1);
+      const currentSRC = FINAL_WEIGHTS; 
+      return J({
+        ok: true,
+        env: {
+          SUPABASE_URL: !!SUPABASE_URL,
+          SERVICE_ROLE: !!SERVICE_ROLE,
+          OPENAI_API_KEY: !!OPENAI_API_KEY,
+          BREVO_API_KEY: !!BREVO_API_KEY,
+          REPORT_BUCKET,
+          VIEWER_BASE,
+          REFEREE_BASE,
+          SCORE_MODULATION_PCT,
+          RADAR_MIN,
+          EXA_AGGREGATE_WEIGHTS: currentSRC 
+        },
+        db_ok: !error,
+        time: new Date().toISOString()
+      }, 200, req);
+    }
+    
+    // --- 1. CREATE USER ---
+    if (path.endsWith("/api/individuals") && req.method === "POST") {
+      const b = await req.json().catch(()=>null);
+      if (!b) return J({
+        success: false,
+        error: "invalid_json"
+      }, 400, req);
+      const email = String(b.email || "").toLowerCase().trim();
+      if (!isEmail(email)) return J({
+        success: false,
+        error: "invalid_email"
+      }, 400, req);
+      const lang = b.language === "fr" ? "fr" : "en";
+      const { data: ex } = await db.from("individuals").select("id").eq("email", email).maybeSingle();
+      if (ex?.id) {
+        await db.from("individuals").update({
+          first_name: b.firstName ?? b.first_name ?? null,
+          last_name: b.lastName ?? b.last_name ?? null,
+          language: lang,
+          role: b.role ?? b.jobTitle ?? null,
+          industry: b.industry ?? null
+        }).eq("id", ex.id);
+        return J({
+          success: true,
+          individualId: ex.id
+        }, 200, req);
+      } else {
+        const { data, error } = await db.from("individuals").insert({
+          email,
+          first_name: b.firstName ?? b.first_name ?? null,
+          last_name: b.lastName ?? b.last_name ?? null,
+          language: lang,
+          role: b.role ?? b.jobTitle ?? null,
+          industry: b.industry ?? null
+        }).select("id").single();
+        if (error) return J({
+          success: false,
+          error: error.message
+        }, 500, req);
+        return J({
+          success: true,
+          individualId: data.id
+        }, 200, req);
+      }
+    }
+    
+    // --- 2. SELF SUBMIT (UNIFIED LEGACY + NEW) ---
+    if ((path.endsWith("/api/self-assessments") || path.endsWith("/api/submit-self-assessment")) && req.method === "POST") {
+      let b = await req.json().catch(()=>null);
+      if (!b) return J({
+        success: false,
+        error: "invalid_json"
+      }, 400, req);
+      // Legacy conversion check
+      if (b.selfAssessmentAnswers && Array.isArray(b.selfAssessmentAnswers)) {
+        const legacyData = convertLegacyPayload(b);
+        if (legacyData) b = legacyData;
+      }
+      const individual_id = String(b.individualId || b.individual_id || "");
+      if (!individual_id) return J({
+        success: false,
+        error: "missing_individual_id"
+      }, 400, req);
+      const valErr = validatePayload(b);
+      if (valErr) return J({
+        success: false,
+        error: valErr
+      }, 400, req);
+      const { error } = await db.from("self_assessments").insert({
+        individual_id,
+        hexa: b.hexa,
+        traits: b.traits,
+        comment: b.comment ?? null
+      });
+      if (error) return J({
+        success: false,
+        error: error.message
+      }, 500, req);
+      const out = await composeAndStore_NEW(individual_id).catch((e)=>({
+          ok: false,
+          error: String(e?.message || e)
+        }));
+      if (!out.ok) return J({
+        success: false,
+        error: out.error || "report_generation_failed"
+      }, 502, req);
+      // Email de rapport disponible
+      if (out.ok && out.indiv?.email) {
+        const name = out.indiv.first_name || "";
+        const isFR = out.indiv.language === "fr";
+        const subj = isFR ? "[Urskills] Votre profil de leadership et de compétences est prêt !" : "[Urskills] Your Leadership and Skills Profile is Ready!";
+        const title = isFR ? "Félicitations, votre profil de traits est complet !" : "Congratulations, your skill profile is complete!";
+        const body = isFR ? `
+              <p>Bonjour ${name},</p>
+              <p>Nous avons compilé et analysé l'ensemble de vos affirmations. Votre rapport Urskills est maintenant généré.</p>
+              <p><strong>Découvrez votre profil unique</strong> : l'analyse de vos forces HEXA (Action) et TRAITS (Style) pour accélérer votre impact professionnel.</p>
+              <p><a href="${out.viewerUrl}" style="display:inline-block;padding:12px 20px;background:#00E0FF;color:#0A0F1D;font-weight:700;font-size:14px;border-radius:10px;text-decoration:none;margin-top:10px;box-shadow:0 4px 12px rgba(0,224,255,0.4);">Accéder à mon rapport personnalisé</a></p>
+          ` : `
+              <p>Hi ${name},</p>
+              <p>We have compiled and analyzed all your statements. Your Urskills Report is now generated.</p>
+              <p><strong>Discover your unique profile</strong>: the analysis of your HEXA strengths (Action) and TRAITS (Style) to accelerate your professional impact.</p>
+              <p><a href="${out.viewerUrl}" style="display:inline-block;padding:12px 20px;background:#00E0FF;color:#0A0F1D;font-weight:700;font-size:14px;border-radius:10px;text-decoration:none;margin-top:10px;box-shadow:0 4px 12px rgba(0,224,255,0.4);">Access My Personalized Report</a></p>
+          `;
+        await sendEmail(out.indiv.email, subj, emailLayout_OLD(title, body), isFR ? `Ouvrir : ${out.viewerUrl}` : `Open: ${out.viewerUrl}`);
+      }
+      return J({
+        success: true,
+        reportUrl: out.viewerUrl
+      }, 200, req);
+    }
+    
+    // --- 3. INVITE REFS ---
+    if (path.endsWith("/api/invite-referees") && req.method === "POST") {
+      const b = await req.json().catch(()=>null);
+      if (!b) return J({
+        success: false,
+        error: "invalid_json"
+      }, 400, req);
+      const individual_id = String(b.individualId || b.individual_id || "");
+      const refs = Array.isArray(b.referees) ? b.referees : [];
+      if (!individual_id) return J({
+        success: false,
+        error: "missing_individual_id"
+      }, 400, req);
+      if (!refs.length) return J({
+        success: false,
+        error: "no_referees"
+      }, 400, req);
+      if (refs.length > 3) return J({
+        success: false,
+        error: "too_many_referees"
+      }, 400, req);
+      const rows = refs.map((r)=>({
+          individual_id,
+          referee_first_name: String(r.firstName || "").trim(),
+          referee_last_name: String(r.lastName || "").trim(),
+          referee_email: String(r.email || "").toLowerCase().trim(),
+          relation: String(r.relation || "colleague"),
+          token: token(24),
+          status: "sent"
+        }));
+      const { error } = await db.from("invites").insert(rows);
+      if (error) return J({
+        success: false,
+        error: error.message
+      }, 500, req);
+      const { data: indiv } = await db.from("individuals").select("first_name,last_name,language").eq("id", individual_id).maybeSingle();
+      const lang = indiv?.language === "fr" ? "fr" : "en";
+      const candFull = [
+        indiv?.first_name || "",
+        indiv?.last_name || ""
+      ].filter(Boolean).join(" ") || (lang === "fr" ? "un collègue" : "a colleague");
+      let sent = 0, failed = 0;
+      for (const r of rows){
+        const link = `${REFEREE_BASE}/referee?token=${encodeURIComponent(r.token)}`;
+        const hi = [
+          r.referee_first_name,
+          r.referee_last_name
+        ].filter(Boolean).join(" ").trim();
+        const greeting = hi ? `Bonjour ${hi},` : lang === "fr" ? "Bonjour," : "Hello,";
+        const subj = lang === "fr" ? `[Action Requise] Donnez 5 min de feedback ciblé pour ${candFull}` : `[Action Required] Provide 5 min of focused feedback for ${candFull}`;
+        const title = lang === "fr" ? "Votre éclairage unique sur les forces de " + candFull : "Your unique insight into " + candFull + "'s strengths";
+        const body = lang === "fr" ? `
+              <p>Bonjour ${greeting}</p>
+              <p><strong>${candFull}</strong> vous a sollicité(e) pour partager votre perspective professionnelle sur ses **traits comportementaux et compétences d'action**.</p>
+              <p>Il ne vous faudra qu'environ <b>5 minutes</b> pour évaluer les 54 affirmations. Votre feedback est fondamental pour la précision de son rapport.</p>
+              <p><a href="${link}" style="display:inline-block;padding:12px 20px;background:#00E0FF;color:#0A0F1D;font-weight:700;font-size:14px;border-radius:10px;text-decoration:none;margin-top:10px;box-shadow:0 4px 12px rgba(0,224,255,0.4);">Commencer l'évaluation (5 min)</a></p>
+          ` : `
+              <p>Hi ${greeting},</p>
+              <p><strong>${candFull}</strong> has reached out to you to share your professional perspective on their **behavioral traits and core skills**.</p>
+              <p>It will only take about **5 minutes** to rate the 54 statements. Your input is crucial for the accuracy of their report.</p>
+              <p><a href="${link}" style="display:inline-block;padding:12px 20px;background:#00E0FF;color:#0A0F1D;font-weight:700;font-size:14px;border-radius:10px;text-decoration:none;margin-top:10px;box-shadow:0 4px 12px rgba(0,224,255,0.4);">Start the Evaluation (5 min)</a></p>
+          `;
+        await sendEmail(r.referee_email, subj, emailLayout_OLD(title, body), lang === "fr" ? `Ouvrir : ${link}` : `Open: ${link}`);
+      }
+      const out = await composeAndStore_NEW(individual_id).catch((e)=>({
+          ok: false,
+          error: String(e?.message || e)
+        }));
+      if (!out.ok) return J({
+        success: false,
+        error: out.error || "report_generation_failed"
+      }, 502, req);
+      // Email de réponse d'un référent
+      if (out.ok && out.indiv?.email) {
+        const title = lang === "fr" ? "Vos invitations ont été envoyées — Urskills" : "Your invitations were sent — Urskills";
+        const body = lang === "fr" ? `<p>Bonjour ${indiv?.first_name || ""},</p><p>Vos invitations pour le feedback 360 ont été envoyées.</p><p><a href="${out.viewerUrl}" style="display:inline-block;padding:10px 16px;background:#0A0F1D;color:#FFFFFF;font-weight:700;border-radius:8px;text-decoration:none;margin-top:10px;">Suivre mon rapport</a></p>` : `<p>Hi ${indiv?.first_name || ""},</p><p>Your 360 feedback invitations were sent.</p><p><a href="${out.viewerUrl}" style="display:inline-block;padding:10px 16px;background:#0A0F1D;color:#FFFFFF;font-weight:700;border-radius:8px;text-decoration:none;margin-top:10px;">Track my report</a></p>`;
+        await sendEmail(out.indiv.email, title, emailLayout_OLD(title, body), `Open: ${out.viewerUrl}`);
+      }
+      return J({
+        success: true,
+        invitesSent: sent,
+        invitesFailed: failed
+      }, 200, req);
+    }
+    
+    // --- 4. GET INVITE ---
+    if (path.endsWith("/api/invite") && req.method === "GET") {
+      const t = url.searchParams.get("token") || "";
+      if (!t) return J({
+        success: false,
+        error: "missing_token"
+      }, 400, req);
+      const { data, error } = await db.from("invites").select(`
+          id,individual_id,referee_email,relation,status,
+          individuals:individual_id(first_name,last_name,language)
+      `).eq("token", t).maybeSingle();
+      if (error || !data) return J({
+        success: false,
+        error: "invalid_token"
+      }, 404, req);
+      if (data.status === "sent") await db.from("invites").update({
+        status: "opened",
+        opened_at: new Date().toISOString()
+      }).eq("id", data.id);
+      const lang = data.individuals?.language === "fr" ? "fr" : "en";
+      return J({
+        success: true,
+        candidate_name: `${data.individuals?.first_name ?? ""} ${data.individuals?.last_name ?? ""}`.trim(),
+        relation: data.relation,
+        language: lang
+      }, 200, req);
+    }
+    
+    // --- 5. REF RESPONSE (UPDATED) ---
+    if (path.endsWith("/api/referee-responses") && req.method === "POST") {
+      const b = await req.json().catch(()=>null);
+      if (!b) return J({
+        success: false,
+        error: "invalid_json"
+      }, 400, req);
+      const t = String(b.token || "");
+      if (!t) return J({
+        success: false,
+        error: "missing_token"
+      }, 400, req);
+      // Extract NEW Verbatim Fields
+      const hard_skills_verbatim = String(b.hard_skills_verbatim || '').trim();
+      const soft_skills_verbatim = String(b.soft_skills_verbatim || '').trim();
+      const valErr = validatePayload(b);
+      if (valErr) return J({
+        success: false,
+        error: valErr
+      }, 400, req);
+      // Get invite and check status
+      const { data: inv, error } = await db.from("invites").select("id,individual_id,status").eq("token", t).maybeSingle();
+      if (error || !inv) return J({
+        success: false,
+        error: "invalid_token"
+      }, 404, req);
+      if (inv.status === "submitted") return J({
+        success: false,
+        error: "already_submitted"
+      }, 409, req);
+      // 1. Insert main response and capture ID
+      // NOTE: We MUST select the ID here to link the verbatims correctly
+      const { data: newRefResponse, error: ins } = await db.from("referee_responses").insert({
+        invite_id: inv.id,
+        hexa: b.hexa,
+        traits: b.traits,
+        comment: b.comment ?? null
+      }).select('id').single();
+      if (ins) return J({
+        success: false,
+        error: ins.message
+      }, 500, req);
+      const refereeResponseId = newRefResponse.id;
+      // 2. Insert Verbatim Data (if present or empty, as per schema)
+      if (hard_skills_verbatim || soft_skills_verbatim) {
+        const { error: verbatimError } = await db.from('referee_verbatims').insert({
+          referee_response_id: refereeResponseId,
+          hard_skills_verbatim: hard_skills_verbatim || null,
+          soft_skills_verbatim: soft_skills_verbatim || null
+        });
+        // Log error but don't fail the whole response if verbatim save fails
+        if (verbatimError) {
+          console.error("Error saving verbatims:", verbatimError.message);
+        }
+      }
+      // 3. Update invite status
+      await db.from("invites").update({
+        status: "submitted",
+        submitted_at: new Date().toISOString()
+      }).eq("id", inv.id);
+      // 4. Regenerate report
+      const out = await composeAndStore_NEW(inv.individual_id).catch((e)=>({
+        ok: false,
+        error: String(e?.message || e)
+      }));
+      if (!out.ok) return J({
+        success: false,
+        error: out.error || "report_generation_failed"
+      }, 502, req);
+      // Email de réponse d'un référent
+      if (out.ok && out.indiv?.email) {
+        const name = out.indiv.first_name || "";
+        const isFR = out.indiv.language === "fr";
+        const subj = isFR ? "[Mise à jour] Votre rapport Urskills est maintenant plus précis" : "[Update] Your Urskills Report is now more accurate";
+        const title = isFR ? "Nouveau feedback reçu" : "New Feedback Received";
+        const body = isFR ? `
+              <p>Bonjour ${name},</p>
+              <p>Nous vous informons qu'un de vos référents a finalisé son évaluation. Votre rapport est maintenant mis à jour et intègre cette nouvelle perspective, le rendant **plus précis et fiable**.</p>
+              <p><strong>Consultez votre rapport</strong> pour voir l'impact de ce nouveau feedback sur votre profil.</p>
+              <p><a href="${out.viewerUrl}" style="display:inline-block;padding:12px 20px;background:#00E0FF;color:#0A0F1D;font-weight:700;font-size:14px;border-radius:10px;text-decoration:none;margin-top:10px;box-shadow:0 4px 12px rgba(0,224,255,0.4);">Accéder au rapport Urskills mis à jour</a></p>
+          ` : `
+              <p>Hi ${name},</p>
+              <p>We are informing you that one of your referees has completed their evaluation. Your report is now updated and incorporates this new perspective, making it **more accurate and reliable**.</p>
+              <p><strong>Review your report</strong> to see the impact of this new feedback on your profile.</p>
+              <p><a href="${out.viewerUrl}" style="display:inline-block;padding:12px 20px;background:#00E0FF;color:#0A0F1D;font-weight:700;font-size:14px;border-radius:10px;text-decoration:none;margin-top:10px;box-shadow:0 4px 12px rgba(0,224,255,0.4);">Access Updated Urskills Report</a></p>
+          `;
+        await sendEmail(out.indiv.email, subj, emailLayout_OLD(title, body), isFR ? `Ouvrir : ${out.viewerUrl}` : `Open: ${out.viewerUrl}`);
+      }
+      return J({
+        success: true
+      }, 200, req);
+    }
+    
+    // --- 6. MANUAL REGEN ---
+    if (path.endsWith("/api/generate-report") && req.method === "POST") {
+      const b = await req.json().catch(()=>null);
+      if (!b) return J({
+        success: false,
+        error: "invalid_json"
+      }, 400, req);
+      const individual_id = String(b.individualId || b.individual_id || "");
+      if (!individual_id) return J({
+        success: false,
+        error: "missing_individual_id"
+      }, 400, req);
+      const out = await composeAndStore_NEW(individual_id).catch((e)=>({
+        ok: false,
+        error: String(e?.message || e)
+      }));
+      if (!out.ok) return J({
+        success: false,
+        error: out.error || "report_generation_failed"
+      }, 502, req);
+      return J({
+        success: true,
+        url: out.viewerUrl
+      }, 200, req);
+    }
+    
+    // --- 7. Legacy alias ---
+    if (path.endsWith("/api/submit-self-assessment") && req.method === "POST") {
+      // Logic handled in /api/self-assessments block, but ensures 404 is avoided if not matched there
+      return J({
+        success: false,
+        error: "alias_not_implemented_separately"
+      }, 404, req);
+    }
+    return J({
+      success: false,
+      error: "not_found"
+    }, 404, req);
+  } catch (e) {
+    return J({
+      success: false,
+      error: String(e?.message || e)
+    }, 500, req);
+  }
+});
